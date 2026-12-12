@@ -124,7 +124,24 @@ pub async fn read_window_controls_for_agent(
     selector: Option<Selector>,
     offset: Option<usize>,
     limit: Option<usize>,
+    agent_permission: Option<Value>,
 ) -> Result<Value, String> {
+    if let Some(permission) = agent_permission {
+        // Dispatch deferred the canonicalizing check to here; await it before the
+        // blocking read. Nested selectors are rebuilt from the typed form, which
+        // serializes absent optionals as null, so those nulls are dropped again.
+        crate::session_permissions::check_invoke_deferred(
+            "read_window_controls_for_agent",
+            json!({
+                "agentPermission": permission,
+                "filePath": file_path,
+                "selector": crate::session_permissions::json_without_nulls(&selector)?,
+                "offset": offset,
+                "limit": limit,
+            }),
+        )
+        .await?;
+    }
     tokio::task::spawn_blocking(move || {
         inspect_window(
             file_path,
@@ -143,7 +160,24 @@ pub async fn edit_window_controls_for_agent(
     expected_hash: String,
     operations: Vec<Operation>,
     dry_run: Option<bool>,
+    agent_permission: Option<Value>,
 ) -> Result<WindowEditResult, String> {
+    if let Some(permission) = agent_permission {
+        // Dispatch deferred the canonicalizing check to here; await it before the
+        // write lock and before any staging. Operation anchors serialize absent
+        // optionals as null, so they are dropped to match the approved plan.
+        crate::session_permissions::check_invoke_deferred(
+            "edit_window_controls_for_agent",
+            json!({
+                "agentPermission": permission,
+                "filePath": file_path,
+                "expectedHash": expected_hash,
+                "operations": crate::session_permissions::json_without_nulls(&operations)?,
+                "dryRun": dry_run,
+            }),
+        )
+        .await?;
+    }
     // Keep staging, hash recheck and cleanup under the existing write lock even
     // if the caller is cancelled after dispatch. History awaits protected commits.
     let write_lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
@@ -199,6 +233,100 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn open_scope(tool: &str, arguments: Value, read_only: bool) -> (String, Value) {
+        let scope = format!("agent-tool-permission-{:016x}", rand::random::<u64>());
+        crate::session_permissions::prepare_runtime(&json!({
+            "operation":"scope.open","scopeId":scope,"workspaceRoot":std::env::temp_dir(),
+            "permissionMode":"workspace-write"
+        }))
+        .unwrap();
+        crate::session_permissions::prepare_runtime(&json!({
+            "operation":"scope.call.open","scopeId":scope,"callId":"call","toolName":tool,
+            "arguments":arguments,"readOnly":read_only,"unconfined":false,"paths":[]
+        }))
+        .unwrap();
+        (scope.clone(), json!({"scopeId":scope,"callId":"call"}))
+    }
+
+    fn close_scope(scope: &str) {
+        let _ = crate::session_permissions::prepare_runtime(
+            &json!({"operation":"scope.close","scopeId":scope}),
+        );
+    }
+
+    #[test]
+    fn deferred_read_permission_rebuilds_the_selector_without_null_fields() {
+        let fixture = Fixture::new();
+        let source = r#"<窗口 名称="W"><按钮Ex 名称="B"/><标签Ex 名称="L"/></窗口>"#;
+        fixture.write(source);
+        // The approved selector only carries a name; the rebuilt payload must not
+        // add a null native_id or the plan comparison would reject every read.
+        let (scope, permission) = open_scope(
+            "read_window_controls",
+            json!({"path":fixture.path(),"selector":{"name":"B"}}),
+            true,
+        );
+        let selector: Selector = serde_json::from_value(json!({"name":"B"})).unwrap();
+        let read = tauri::async_runtime::block_on(read_window_controls_for_agent(
+            fixture.path().to_string_lossy().to_string(),
+            Some(selector),
+            Some(0),
+            Some(100),
+            Some(permission.clone()),
+        ))
+        .unwrap();
+        assert!(read["controls"]["nodes"].is_array());
+        let other: Selector = serde_json::from_value(json!({"name":"other"})).unwrap();
+        let denied = tauri::async_runtime::block_on(read_window_controls_for_agent(
+            fixture.path().to_string_lossy().to_string(),
+            Some(other),
+            Some(0),
+            Some(100),
+            Some(permission),
+        ))
+        .unwrap_err();
+        assert_eq!(denied, "窗口读取参数与调用许可不匹配");
+        close_scope(&scope);
+    }
+
+    #[test]
+    fn deferred_edit_permission_rebuilds_operation_anchors() {
+        let fixture = Fixture::new();
+        let source = r#"<窗口 名称="W"><按钮Ex 名称="B"/><标签Ex 名称="L"/></窗口>"#;
+        let before = fixture.write(source);
+        // The approved plan is the null-free shape the UI sends; the command
+        // deserializes it into typed operations and must rebuild that same shape.
+        let approved = json!([{"op":"delete","target":{"name":"B"}}]);
+        let operations = Fixture::operations();
+        let (scope, permission) = open_scope(
+            "preview_window_control_edit",
+            json!({"path":fixture.path(),"expected_hash":before,"operations":approved}),
+            true,
+        );
+        let preview = tauri::async_runtime::block_on(edit_window_controls_for_agent(
+            fixture.path().to_string_lossy().to_string(),
+            before.clone(),
+            operations,
+            Some(true),
+            Some(permission.clone()),
+        ))
+        .unwrap();
+        assert!(preview.dry_run && preview.changed);
+        assert_eq!(std::fs::read(fixture.path()).unwrap(), source.as_bytes());
+        let changed: Vec<Operation> =
+            serde_json::from_value(json!([{"op":"delete","target":{"name":"L"}}])).unwrap();
+        let denied = tauri::async_runtime::block_on(edit_window_controls_for_agent(
+            fixture.path().to_string_lossy().to_string(),
+            before,
+            changed,
+            Some(true),
+            Some(permission),
+        ))
+        .unwrap_err();
+        assert_eq!(denied, "窗口编辑参数与调用许可不匹配");
+        close_scope(&scope);
     }
 
     #[test]

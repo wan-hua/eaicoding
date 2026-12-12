@@ -50,7 +50,24 @@ pub async fn write_text_file(
     content: String,
     encoding: Option<String>,
     expected_hash: Option<String>,
+    agent_permission: Option<serde_json::Value>,
 ) -> Result<WriteTextResult, String> {
+    if let Some(permission) = agent_permission {
+        // Dispatch deferred the canonicalizing check to here; await it before the
+        // write lock, the baseline read or any write. Optional fields stay present
+        // as null because that is exactly what the agent IPC payload carries.
+        crate::session_permissions::check_invoke_deferred(
+            "write_text_file",
+            serde_json::json!({
+                "agentPermission": permission,
+                "filePath": file_path,
+                "content": content,
+                "encoding": encoding,
+                "expectedHash": expected_hash,
+            }),
+        )
+        .await?;
+    }
     let _lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
     let path = PathBuf::from(&file_path);
     let baseline = match tokio::fs::metadata(&path).await {
@@ -274,6 +291,11 @@ async fn write_text_file_inner(
 // read_text_file_for_agent — 供 Agent 工具读取本地文件内容
 // ---------------------------------------------------------------------------
 
+/// Refuse unbounded agent reads before allocating the raw/decode/page buffers.
+/// Keep this cap explicit: the reader still returns the complete hash and page metadata
+/// for files within the limit, while oversized files receive a stable error prefix.
+const MAX_AGENT_READ_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFileResult {
     pub path: String,
@@ -307,9 +329,31 @@ pub async fn read_text_file_for_agent(
         return Err(format!("not_found: 文件不存在：{}", file_path));
     }
 
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|err| format!("读取文件失败：{}", err))?;
+    if metadata.len() > MAX_AGENT_READ_BYTES {
+        return Err(format!(
+            "文件过大：read_text_file_for_agent 仅支持不超过 {} 字节，实际 {} 字节：{}",
+            MAX_AGENT_READ_BYTES,
+            metadata.len(),
+            file_path
+        ));
+    }
+
     let raw = tokio::fs::read(&path)
         .await
         .map_err(|err| format!("读取文件失败：{}", err))?;
+    // Metadata can become stale while the file is being read; retain the same
+    // safety contract if a concurrent writer grows it after the preflight check.
+    if raw.len() as u64 > MAX_AGENT_READ_BYTES {
+        return Err(format!(
+            "文件过大：read_text_file_for_agent 仅支持不超过 {} 字节，实际 {} 字节：{}",
+            MAX_AGENT_READ_BYTES,
+            raw.len(),
+            file_path
+        ));
+    }
 
     let byte_count = raw.len();
     let hash = code_hash(&raw);
@@ -436,7 +480,24 @@ pub async fn apply_text_patch_for_agent(
     replace: String,
     expected_hash: String,
     encoding: Option<String>,
+    agent_permission: Option<serde_json::Value>,
 ) -> Result<TextPatchResult, String> {
+    if let Some(permission) = agent_permission {
+        // Dispatch deferred the canonicalizing check to here; await it before the
+        // write lock or the source read.
+        crate::session_permissions::check_invoke_deferred(
+            "apply_text_patch_for_agent",
+            serde_json::json!({
+                "agentPermission": permission,
+                "filePath": file_path,
+                "search": search,
+                "replace": replace,
+                "expectedHash": expected_hash,
+                "encoding": encoding,
+            }),
+        )
+        .await?;
+    }
     let _lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
     let raw = tokio::fs::read(&file_path)
         .await
@@ -552,6 +613,7 @@ mod source_tests {
                 "首行\n目标 ＝ 1\n".into(),
                 Some("gbk".into()),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -567,6 +629,7 @@ mod source_tests {
                 "目标 ＝ 1".into(),
                 "目标 ＝ 2".into(),
                 read.code_hash,
+                None,
                 None,
             )
             .await
@@ -599,6 +662,28 @@ mod source_tests {
         assert_eq!(page.content, "尾部业务\n");
     }
     #[test]
+    fn oversized_agent_read_is_rejected_before_decode() {
+        tauri::async_runtime::block_on(async {
+            let path = std::env::temp_dir().join(format!(
+                "eaicoding-agent-read-limit-{:016x}.txt",
+                rand::random::<u64>()
+            ));
+            std::fs::write(&path, vec![b'x'; MAX_AGENT_READ_BYTES as usize + 1]).unwrap();
+            let error = read_text_file_for_agent(
+                path.to_string_lossy().to_string(),
+                Some(1),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.starts_with("文件过大："));
+            assert!(error.contains(&MAX_AGENT_READ_BYTES.to_string()));
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+    #[test]
     fn large_file_patch_preserves_unrelated_source_and_crlf() {
         let source = "原有代码\r\n".repeat(5000) + "目标 ＝ 1\r\n";
         let result = replace_unique(&source, "目标 ＝ 1\n", "目标 ＝ 2\n").unwrap();
@@ -625,15 +710,20 @@ mod source_tests {
                 "目标 ＝ 1".into(),
                 "目标 ＝ 2".into(),
                 page.code_hash.clone(),
+                None,
                 None
             )
             .await
             .is_err());
-            assert!(
-                write_text_file(name.clone(), "覆盖".into(), None, Some(page.code_hash))
-                    .await
-                    .is_err()
-            );
+            assert!(write_text_file(
+                name.clone(),
+                "覆盖".into(),
+                None,
+                Some(page.code_hash),
+                None
+            )
+            .await
+            .is_err());
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "外部编辑\n目标 ＝ 1"
@@ -651,7 +741,7 @@ mod source_tests {
             let existing_name = existing.to_string_lossy().to_string();
             fs_write(&existing, "keep");
             assert!(
-                write_text_file(existing_name.clone(), "overwrite".into(), None, None)
+                write_text_file(existing_name.clone(), "overwrite".into(), None, None, None)
                     .await
                     .is_err()
             );
@@ -660,11 +750,65 @@ mod source_tests {
             let fresh = std::env::temp_dir()
                 .join(format!("eaicoding-new-{:016x}.txt", rand::random::<u64>()));
             let fresh_name = fresh.to_string_lossy().to_string();
-            write_text_file(fresh_name, "created".into(), None, None)
+            write_text_file(fresh_name, "created".into(), None, None, None)
                 .await
                 .unwrap();
             assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "created");
             std::fs::remove_file(fresh).unwrap();
+        });
+    }
+    #[test]
+    fn deferred_permission_checks_before_writing_and_rejects_other_paths() {
+        tauri::async_runtime::block_on(async {
+            let root = std::env::temp_dir().join(format!(
+                "eaicoding-deferred-write-{:016x}",
+                rand::random::<u64>()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let approved = root.join("approved.txt");
+            let target = root.join("other.txt");
+            let scope = format!("agent-tool-permission-{:016x}", rand::random::<u64>());
+            crate::session_permissions::prepare_runtime(&serde_json::json!({
+                "operation":"scope.open","scopeId":scope,"workspaceRoot":root,
+                "permissionMode":"workspace-write"
+            }))
+            .unwrap();
+            crate::session_permissions::prepare_runtime(&serde_json::json!({
+                "operation":"scope.call.open","scopeId":scope,"callId":"write",
+                "toolName":"save_text_file","arguments":{"path":approved,"content":"approved"},
+                "readOnly":false,"unconfined":false,"paths":[{"path":approved,"write":true}]
+            }))
+            .unwrap();
+            let permission = serde_json::json!({"scopeId":scope,"callId":"write"});
+            // The rebuilt camelCase payload matches the approved call, so the write runs.
+            write_text_file(
+                approved.to_string_lossy().to_string(),
+                "approved".into(),
+                None,
+                None,
+                Some(permission.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&approved).unwrap(), "approved");
+            // The same token cannot write another path: the command awaits the full
+            // check before the write lock and before any file access.
+            let denied = write_text_file(
+                target.to_string_lossy().to_string(),
+                "approved".into(),
+                None,
+                None,
+                Some(permission),
+            )
+            .await
+            .unwrap_err();
+            // The bound path/content are rechecked inside the command, not at dispatch.
+            assert_eq!(denied, "写入参数与调用许可不匹配");
+            assert!(!target.exists());
+            let _ = crate::session_permissions::prepare_runtime(
+                &serde_json::json!({"operation":"scope.close","scopeId":scope}),
+            );
+            std::fs::remove_dir_all(root).unwrap();
         });
     }
     #[test]

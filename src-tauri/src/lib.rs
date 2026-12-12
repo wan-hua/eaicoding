@@ -177,7 +177,11 @@ pub fn run() {
                     return true;
                 }
                 if let tauri::ipc::InvokeBody::Json(payload) = invoke.message.payload() {
-                    if let Err(error) = session_permissions::check_invoke(invoke.message.command(), payload) {
+                    // Path-heavy commands defer their canonicalizing check to the
+                    // command body, off this synchronous WebView2 callback.
+                    if let Err(error) =
+                        session_permissions::check_dispatch(invoke.message.command(), payload)
+                    {
                         invoke.resolver.reject(error);
                         return true;
                     }

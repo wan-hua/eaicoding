@@ -1122,7 +1122,23 @@ fn run_batch_with_hook(
 pub async fn apply_batch_edit_for_agent(
     edits: Vec<BatchEdit>,
     dry_run: Option<bool>,
+    agent_permission: Option<serde_json::Value>,
 ) -> Result<BatchEditResult, String> {
+    if let Some(permission) = agent_permission {
+        // The dispatch gate deferred the canonicalizing check to here: await it
+        // before taking the write lock or touching any file. The payload rebuilds
+        // the camelCase IPC arguments, keeping absent optionals absent because the
+        // approved plan never contains explicit nulls.
+        crate::session_permissions::check_invoke_deferred(
+            "apply_batch_edit_for_agent",
+            serde_json::json!({
+                "agentPermission": permission,
+                "edits": crate::session_permissions::json_without_nulls(&edits)?,
+                "dryRun": dry_run,
+            }),
+        )
+        .await?;
+    }
     let guard = crate::local_files::FILE_WRITE_LOCK.lock().await;
     // Move the guard into blocking work: abandoning an IPC future cannot release
     // the global lock while its filesystem transaction is still running.

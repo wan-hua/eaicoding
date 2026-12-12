@@ -506,7 +506,26 @@ pub async fn agent_terminal_open(
     cols: Option<u16>,
     rows: Option<u16>,
     request_id: Option<String>,
+    agent_permission: Option<Value>,
 ) -> Result<TerminalInfo, String> {
+    if let Some(permission) = agent_permission {
+        // Dispatch deferred the canonicalizing check to here; await it before the
+        // lease capture, settings read or PTY spawn.
+        crate::session_permissions::check_invoke_deferred(
+            "agent_terminal_open",
+            serde_json::json!({
+                "agentPermission": permission,
+                "scopeId": scope_id,
+                "workspaceRoot": workspace_root,
+                "executable": executable,
+                "args": args,
+                "cwd": cwd,
+                "cols": cols,
+                "rows": rows,
+            }),
+        )
+        .await?;
+    }
     // Capture before the first await; a downgrade/upgrade cannot revive this request.
     let lease = current_lease(&scope_id)?;
     crate::task_cancel::cancellable(request_id, async {
