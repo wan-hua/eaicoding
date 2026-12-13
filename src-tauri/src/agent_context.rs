@@ -115,10 +115,10 @@ fn collect(workspace_root: &str) -> Result<WorkspaceInstructions, String> {
     for directory in directory_chain(&project_root, &workspace) {
         for name in BASE_CANDIDATES.iter().chain(LOCAL_CANDIDATES.iter()) {
             let path = directory.join(name);
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
+            let Ok(entry_metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
+            if !entry_metadata.file_type().is_symlink() && !entry_metadata.is_file() {
                 continue;
             }
             let Ok(canonical) = fs::canonicalize(&path) else {
@@ -130,6 +130,12 @@ fn collect(workspace_root: &str) -> Result<WorkspaceInstructions, String> {
                     .and_then(|name| name.to_str())
                     .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
             {
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(&canonical) else {
+                continue;
+            };
+            if !metadata.is_file() {
                 continue;
             }
             if !seen.insert(canonical.clone()) {
@@ -238,23 +244,38 @@ mod tests {
         let root = fixture("symlink");
         let outside = fixture("symlink-target");
         fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
         fs::write(root.join(".env"), b"local secret").unwrap();
+        fs::write(root.join("shared/AGENTS.md"), b"shared rule").unwrap();
         fs::write(outside.join("AGENTS.md"), b"outside secret").unwrap();
 
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(root.join(".env"), root.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(root.join("shared/AGENTS.md"), root.join("AGENTS.md"))
+                .unwrap();
             std::os::unix::fs::symlink(outside.join("AGENTS.md"), root.join("CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink(root.join(".env"), root.join("CLAUDE.local.md")).unwrap();
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::symlink_file(root.join(".env"), root.join("AGENTS.md")).unwrap();
+            std::os::windows::fs::symlink_file(
+                root.join("shared/AGENTS.md"),
+                root.join("AGENTS.md"),
+            )
+            .unwrap();
             std::os::windows::fs::symlink_file(outside.join("AGENTS.md"), root.join("CLAUDE.md"))
+                .unwrap();
+            std::os::windows::fs::symlink_file(root.join(".env"), root.join("CLAUDE.local.md"))
                 .unwrap();
         }
 
         let collected = collect(&root.to_string_lossy()).unwrap();
-        assert!(collected.files.is_empty());
+        assert_eq!(collected.files.len(), 1);
+        assert_eq!(collected.files[0].display_path, "AGENTS.md");
+        assert_eq!(
+            PathBuf::from(&collected.files[0].path),
+            fs::canonicalize(root.join("shared/AGENTS.md")).unwrap()
+        );
 
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
