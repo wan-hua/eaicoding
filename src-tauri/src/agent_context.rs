@@ -115,15 +115,23 @@ fn collect(workspace_root: &str) -> Result<WorkspaceInstructions, String> {
     for directory in directory_chain(&project_root, &workspace) {
         for name in BASE_CANDIDATES.iter().chain(LOCAL_CANDIDATES.iter()) {
             let path = directory.join(name);
-            let Ok(metadata) = fs::metadata(&path) else {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !metadata.is_file() {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
                 continue;
             }
             let Ok(canonical) = fs::canonicalize(&path) else {
                 continue;
             };
+            if !canonical.starts_with(&project_root)
+                || !canonical
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
             if !seen.insert(canonical.clone()) {
                 continue;
             }
@@ -223,6 +231,33 @@ mod tests {
         assert!(collected.files.is_empty());
         assert_eq!(collected.oversized, vec!["AGENTS.md"]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ignores_instruction_symlinks_to_files_inside_or_outside_the_project() {
+        let root = fixture("symlink");
+        let outside = fixture("symlink-target");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".env"), b"local secret").unwrap();
+        fs::write(outside.join("AGENTS.md"), b"outside secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".env"), root.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(outside.join("AGENTS.md"), root.join("CLAUDE.md")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(root.join(".env"), root.join("AGENTS.md")).unwrap();
+            std::os::windows::fs::symlink_file(outside.join("AGENTS.md"), root.join("CLAUDE.md"))
+                .unwrap();
+        }
+
+        let collected = collect(&root.to_string_lossy()).unwrap();
+        assert!(collected.files.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]
