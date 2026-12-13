@@ -68,8 +68,12 @@ fn directory_chain(root: &Path, leaf: &Path) -> Vec<PathBuf> {
     let mut chain = vec![leaf.to_path_buf()];
     let mut current = leaf;
     while current != root {
-        let Some(parent) = current.parent() else { break };
-        if !parent.starts_with(root) { break; }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
         chain.push(parent.to_path_buf());
         current = parent;
     }
@@ -111,17 +115,27 @@ fn collect(workspace_root: &str) -> Result<WorkspaceInstructions, String> {
     for directory in directory_chain(&project_root, &workspace) {
         for name in BASE_CANDIDATES.iter().chain(LOCAL_CANDIDATES.iter()) {
             let path = directory.join(name);
-            let Ok(metadata) = fs::metadata(&path) else { continue };
-            if !metadata.is_file() { continue; }
-            let Ok(canonical) = fs::canonicalize(&path) else { continue };
-            if !seen.insert(canonical.clone()) { continue; }
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let Ok(canonical) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
             let display = display_path(&project_root, &path);
             if metadata.len() > MAX_SOURCE_BYTES {
                 oversized.push(display);
                 continue;
             }
             if files.len() >= MAX_INSTRUCTION_FILES {
-                notes.push(format!("指令文件超过 {MAX_INSTRUCTION_FILES} 个，已忽略 {display}"));
+                notes.push(format!(
+                    "指令文件超过 {MAX_INSTRUCTION_FILES} 个，已忽略 {display}"
+                ));
                 continue;
             }
             files.push(InstructionFile {
@@ -132,8 +146,12 @@ fn collect(workspace_root: &str) -> Result<WorkspaceInstructions, String> {
         }
     }
     Ok(WorkspaceInstructions {
-        project_root: without_verbatim_prefix(&project_root).to_string_lossy().into_owned(),
-        workspace_root: without_verbatim_prefix(&workspace).to_string_lossy().into_owned(),
+        project_root: without_verbatim_prefix(&project_root)
+            .to_string_lossy()
+            .into_owned(),
+        workspace_root: without_verbatim_prefix(&workspace)
+            .to_string_lossy()
+            .into_owned(),
         files,
         oversized,
         notes,
@@ -181,7 +199,12 @@ mod tests {
             .collect();
         assert_eq!(
             displays,
-            vec!["AGENTS.md", "packages/app/AGENTS.md", "packages/app/CLAUDE.md", "packages/app/CLAUDE.local.md"]
+            vec![
+                "AGENTS.md",
+                "packages/app/AGENTS.md",
+                "packages/app/CLAUDE.md",
+                "packages/app/CLAUDE.local.md"
+            ]
         );
         assert_eq!(collected.project_root, root.to_string_lossy());
         fs::remove_dir_all(root).unwrap();
@@ -191,7 +214,11 @@ mod tests {
     fn reports_oversized_instructions_without_loading_them() {
         let root = fixture("oversized");
         fs::create_dir_all(root.join(".git")).unwrap();
-        fs::write(root.join("AGENTS.md"), vec![b'x'; (MAX_SOURCE_BYTES + 1) as usize]).unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            vec![b'x'; (MAX_SOURCE_BYTES + 1) as usize],
+        )
+        .unwrap();
         let collected = collect(&root.to_string_lossy()).unwrap();
         assert!(collected.files.is_empty());
         assert_eq!(collected.oversized, vec!["AGENTS.md"]);
