@@ -8,7 +8,7 @@ import { checkToolPaths, checkScopedPaths, grantSelectedPath, extensionRequest, 
 import { bindPermissionSignal, effectivePermissionMode, registerPermissionScope, withAgentPermission, type PermissionApprovalContext } from '@/services/permissions';
 import { validateToolArguments } from './tool-schema';
 import { invoke } from "@tauri-apps/api/core";
-import { abortable, abortError, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
+import { abortable, abortError, bindAgentNativeCommand, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { AgentApprovalRequest, AgentChoiceOption, ToolDefinition, ToolResult, ToolParameter } from "@/types/llm";
 import type { EasyLanguageEnvScan } from "@/services/easy-language-env";
@@ -19,6 +19,7 @@ import { semanticSearchJingyiModule } from "@/services/agent/knowledge/jingyi-ve
 import { searchUserModules } from "@/services/knowledge/module-search";
 import { splitFields as splitECodeFields } from "@/services/knowledge/module-parser";
 import { analyzeECodeProjectContent, buildECodeContextPack } from "./ecode-analysis";
+import type { ECodeProjectImpact } from "./ecode-impact";
 import { isECodeBackendPath, isECodeModulePath, isECodeTextSourcePath, isECodeWindowPath } from "./ecode-paths";
 import {
   applySearchReplaceToText,
@@ -36,7 +37,8 @@ import {
 function invokeTask<T = unknown>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const permission = withAgentPermission({}, signal);
   return invokeHistoryNative(command, args, signal, (resolved, protectedWrite) => protectedWrite
-    ? invoke<T>(command, { ...resolved, ...permission })
+    ? bindAgentNativeCommand(command, { ...resolved, ...permission }, signal)
+      .then((authorized) => invoke<T>(command, authorized))
     : nativeInvokeTask<T>(command, { ...resolved, ...permission }, signal));
 }
 
@@ -56,6 +58,7 @@ export interface ECodeProjectResult {
 
 export interface ECodeBaselineBuildResult {
   success: boolean;
+  diagnostics?: EclDiagnostic[];
   source_path: string;
   ecode_dir: string | null;
   output_path: string | null;
@@ -74,6 +77,7 @@ export interface ECodeBaselineBuildResult {
   } | null;
   compiled: {
     success: boolean;
+    diagnostics?: EclDiagnostic[];
     output_path: string | null;
     stdout: string;
     stderr: string;
@@ -193,6 +197,7 @@ export interface ECodeProjectAnalysisResult {
     sensitive_field_count: number;
   };
   findings: ECodeAnalysisFinding[];
+  impact: ECodeProjectImpact;
   duplicate_groups: ECodeDuplicateGroup[];
   recommended_next_reads: string[];
   note: string;
@@ -227,6 +232,7 @@ export interface ECodeContextPackResult {
   metrics: ECodeProjectAnalysisResult["metrics"];
   files: ECodeContextFile[];
   findings: ECodeAnalysisFinding[];
+  impact: ECodeProjectImpact;
   duplicate_groups: ECodeDuplicateGroup[];
   recommended_full_reads: string[];
   note: string;
@@ -234,6 +240,7 @@ export interface ECodeContextPackResult {
 
 export interface ECodeProjectBuildResult {
   success: boolean;
+  diagnostics?: EclDiagnostic[];
   ecode_dir: string;
   stage: "ecode_to_efile" | "ecl_compile" | "done";
   source_path: string | null;
@@ -246,6 +253,7 @@ export interface ECodeProjectBuildResult {
   };
   compiled: {
     success: boolean;
+    diagnostics?: EclDiagnostic[];
     output_path: string | null;
     stdout: string;
     stderr: string;
@@ -255,8 +263,22 @@ export interface ECodeProjectBuildResult {
   stderr: string;
 }
 
+export interface EclDiagnostic {
+  severity: "error" | "warning" | "info";
+  message: string;
+  raw: string;
+  file?: string | null;
+  /** Compiler coordinates, which can differ from exported text source lines. */
+  line?: number | null;
+  column?: number | null;
+  assembly?: string | null;
+  subprogram?: string | null;
+  code?: string | null;
+}
+
 export interface CompileResult {
   success: boolean;
+  diagnostics?: EclDiagnostic[];
   stdout: string;
   stderr: string;
   output_path: string | null;
@@ -330,6 +352,7 @@ export interface RegisteredTool {
   readOnly?: boolean;
   unconfined?: boolean;
   permissionRequest?: (args: Record<string, unknown>) => Record<string, unknown>;
+  mcpApp?: { serverId: string; toolName: string; resourceUri: string };
   definition: ToolDefinition;
   executor: ToolExecutor;
 }
@@ -2315,15 +2338,16 @@ function collectReadableECodeFiles(files: string[], limit = 20): string[] {
 
 
 
-export async function searchJingyiKnowledge(query: string, limit = 8) {
+export async function searchJingyiKnowledge(query: string, limit = 8, signal?: AbortSignal) {
   const safeLimit = Math.max(1, Math.min(limit, 20));
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     try {
-      return await invoke("search_jingyi_module_rust", {
+      return await invokeTask("search_jingyi_module_rust", {
         query,
         limit: safeLimit,
-      });
+      }, signal);
     } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       console.warn("[eaicoding] Rust Jingyi search failed; falling back to TS search", error);
     }
   }
@@ -2715,7 +2739,7 @@ const searchJingyiModule: RegisteredTool = {
     const query = readString(args, "query");
     if (!query) throw new Error("缺少必填参数 query");
     const limit = Math.max(1, Math.min(typeof args.limit === "number" ? args.limit : 8, 20));
-    return searchJingyiKnowledge(query, limit);
+    return searchJingyiKnowledge(query, limit, ctx.signal);
   },
 };
 
@@ -3044,7 +3068,7 @@ const analyzeECodeProject: RegisteredTool = {
     name: "analyze_ecode_project",
     description:
       "对 export_efile_to_ecode 导出的易语言文本工程做静态质量分析。" +
-      "它会读取主工程源码及地图中的工程对象，返回相似代码、URL/选择器、网络调用等词法检查线索与覆盖状态；这些不是控制流或类型正确性证明。默认跳过模块依赖源码。",
+      "它会读取主工程源码及工程地图，返回静态质量线索、模块/支持库依赖，以及窗口事件到处理子程序和词法调用引用的影响关系，并标记未解析项与扫描覆盖情况。调用候选不代表类型或动态派发已解析，默认跳过模块依赖源码。",
     parameters: {
       type: "object",
       properties: {
@@ -3059,7 +3083,9 @@ const analyzeECodeProject: RegisteredTool = {
         },
         max_files: {
           type: "integer",
-          description: "最多分析多少个源码文件，默认 40。",
+          description: "最多分析多少个源码文件，默认 40，最大 1000。",
+          minimum: 1,
+          maximum: 1000,
           nullable: true,
         },
       },
@@ -3071,7 +3097,7 @@ const analyzeECodeProject: RegisteredTool = {
     if (!ecodeDir) throw new Error("缺少必填参数 ecode_dir");
     const includeModules = readBoolean(args, "include_modules", false);
     const maxFiles = typeof args.max_files === "number" ? args.max_files : null;
-    return analyzeECodeProjectContent(ecodeDir, includeModules, maxFiles);
+    return analyzeECodeProjectContent(ecodeDir, includeModules, maxFiles, ctx.signal);
   },
 };
 
@@ -3080,7 +3106,7 @@ const inspectECodeContext: RegisteredTool = {
     name: "inspect_ecode_context",
     description:
       "为导出的易语言文本工程生成面向模型的上下文包，类似 AI coding agent 的 repo/context map。" +
-      "它会结合项目地图、静态质量分析、用户关注点，返回关键文件轮廓、风险片段、重复逻辑和 recommended_full_reads；用于减少盲目 read_file 和中途停顿。",
+      "它会结合项目地图、依赖及窗口事件/词法调用影响关系、静态质量分析和用户关注点，返回关键文件轮廓、风险片段、覆盖状态与 recommended_full_reads。",
     parameters: {
       type: "object",
       properties: {
@@ -3119,7 +3145,7 @@ const inspectECodeContext: RegisteredTool = {
     const includeModules = readBoolean(args, "include_modules", false);
     const maxFiles = typeof args.max_files === "number" ? args.max_files : null;
     const maxSnippets = typeof args.max_snippets === "number" ? args.max_snippets : null;
-    return buildECodeContextPack(ecodeDir, focus, includeModules, maxFiles, maxSnippets);
+    return buildECodeContextPack(ecodeDir, focus, includeModules, maxFiles, maxSnippets, ctx.signal);
   },
 };
 
@@ -3354,6 +3380,7 @@ const compileEFile: RegisteredTool = {
       success: result.success,
       output_path: result.output_path,
       source_path: result.source_path ?? targetPath,
+      diagnostics: result.diagnostics ?? [],
       input_sha256: result.input_sha256,
       output_sha256: result.output_sha256,
       stderr: trimOutput(result.stderr, 3500),
@@ -3423,6 +3450,7 @@ const buildECodeProject: RegisteredTool = {
       return {
         success: false,
         ecode_dir: ecodeDir,
+        diagnostics: [],
         stage: "ecode_to_efile",
         source_path: generated.output_path,
         output_path: null,
@@ -3449,6 +3477,7 @@ const buildECodeProject: RegisteredTool = {
     return {
       success: compiled.success,
       ecode_dir: ecodeDir,
+      diagnostics: compiled.diagnostics ?? [],
       stage: compiled.success ? "done" : "ecl_compile",
       source_path: generated.output_path,
       output_path: compiled.output_path,
@@ -3461,6 +3490,7 @@ const buildECodeProject: RegisteredTool = {
       compiled: {
         success: compiled.success,
         output_path: compiled.output_path,
+        diagnostics: compiled.diagnostics ?? [],
         stdout: trimOutput(compiled.stdout, 2000),
         stderr: trimOutput(compiled.stderr, 3500),
       },
@@ -3518,6 +3548,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       return {
         success: false,
         source_path: targetPath,
+        diagnostics: [],
         ecode_dir: exported.ecode_dir,
         output_path: null,
         stage: "efile_to_ecode",
@@ -3545,6 +3576,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       return {
         success: false,
         source_path: targetPath,
+        diagnostics: [],
         ecode_dir: exported.ecode_dir,
         output_path: null,
         stage: "ecode_to_efile",
@@ -3578,6 +3610,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
     return {
       success: compiled.success,
       source_path: targetPath,
+      diagnostics: compiled.diagnostics ?? [],
       ecode_dir: exported.ecode_dir,
       output_path: compiled.output_path,
       stage: compiled.success ? "done" : "ecl_compile",
@@ -3596,6 +3629,7 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       compiled: {
         success: compiled.success,
         output_path: compiled.output_path,
+        diagnostics: compiled.diagnostics ?? [],
         stdout: trimOutput(compiled.stdout, 2000),
         stderr: trimOutput(compiled.stderr, 3500),
       },
@@ -3884,6 +3918,7 @@ const closedLoopBuild: RegisteredTool = {
     let lastGenerated: ECodeProjectResult | null = null;
     let lastCompiled: CompileResult | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      lastCompiled = null;
       lastGenerated = await invokeTask<ECodeProjectResult>("generate_efile_from_code", {
         code,
         outputPath: makeConfiguredEFilePath("generated.e", "generated") ?? "",
@@ -3900,12 +3935,14 @@ const closedLoopBuild: RegisteredTool = {
           attempts: attempt,
           source_path: lastGenerated.output_path,
           output_path: lastCompiled.output_path,
+          diagnostics: lastCompiled.diagnostics ?? [],
         };
       }
     }
     return {
       success: false,
       attempts: maxAttempts,
+      diagnostics: lastCompiled?.diagnostics ?? [],
       generate_stderr: trimOutput(lastGenerated?.stderr ?? "", 1500),
       compile_stderr: trimOutput(lastCompiled?.stderr ?? "", 2500),
       stage: lastCompiled ? "ecl_compile" : "ecode_to_efile",

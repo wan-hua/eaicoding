@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { open } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
@@ -28,17 +28,38 @@ export function SkillsManager({ active, disabled = false, onConfig, onBusyChange
   const [removing, setRemoving] = useState<string | null>(null);
   const [editor, setEditor] = useState<SkillEditor | null>(null);
   const [discard, setDiscard] = useState(false);
+  const workspacePath = useChatStore(state => state.sessions.find(session => session.id === state.activeSessionId)?.workspacePath);
   const locked = useRef(false);
   const lifetime = useRef(0);
+  const operationSequence = useRef(0);
+  const activeOperation = useRef<number | null>(null);
+  const refreshQueued = useRef(false);
+  const workspaceRef = useRef(workspacePath);
+  const workspaceRevision = useRef(0);
+  const activeRef = useRef(active);
+  const disabledRef = useRef(disabled);
+  activeRef.current = active;
+  disabledRef.current = disabled;
   const editorId = useId();
-  const workspacePath = useChatStore(state => state.sessions.find(session => session.id === state.activeSessionId)?.workspacePath);
   const dirty = !!editor && editor.content !== editor.original;
   const busy = !!pending || disabled;
 
   useEffect(() => {
     lifetime.current++;
-    return () => { lifetime.current++; locked.current = false; onBusyChange(false); };
+    return () => {
+      lifetime.current++;
+      activeOperation.current = null;
+      locked.current = false;
+      refreshQueued.current = false;
+      onBusyChange(false);
+    };
   }, [onBusyChange]);
+  useLayoutEffect(() => {
+    if (workspaceRef.current === workspacePath) return;
+    workspaceRef.current = workspacePath;
+    workspaceRevision.current++;
+    setInventory(null);
+  }, [workspacePath]);
   useEffect(() => {
     if (!dirty) return;
     const protect = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
@@ -49,7 +70,13 @@ export function SkillsManager({ active, disabled = false, onConfig, onBusyChange
   async function perform<T = ExtensionInventory>(action: string, input: ManagementInput, success: (value: T) => void, failure?: () => void) {
     if (locked.current || disabled) return false;
     const generation = lifetime.current;
-    const current = () => generation === lifetime.current;
+    const requestWorkspace = workspaceRef.current;
+    const requestWorkspaceRevision = workspaceRevision.current;
+    const operationId = ++operationSequence.current;
+    activeOperation.current = operationId;
+    const current = () => generation === lifetime.current
+      && requestWorkspace === workspaceRef.current
+      && requestWorkspaceRevision === workspaceRevision.current;
     locked.current = true; setPending(action); onBusyChange(true); setError(''); setNotice('');
     try {
       const values = typeof input === 'function' ? await input() : input;
@@ -64,14 +91,36 @@ export function SkillsManager({ active, disabled = false, onConfig, onBusyChange
       if (current()) { failure?.(); setError(message(cause)); }
       return false;
     } finally {
-      if (current()) { locked.current = false; setPending(''); onBusyChange(false); }
+      if (activeOperation.current === operationId) {
+        activeOperation.current = null;
+        locked.current = false;
+        setPending('');
+        onBusyChange(false);
+        if (refreshQueued.current) {
+          if (!activeRef.current) refreshQueued.current = false;
+          else if (!disabledRef.current) {
+            refreshQueued.current = false;
+            queueMicrotask(() => {
+              if (activeRef.current && !disabledRef.current) refreshRef.current();
+            });
+          }
+        }
+      }
     }
   }
 
-  const refresh = () => perform('skills.list', {}, value => setInventory(value));
+  const refresh = () => {
+    if (!activeRef.current) { refreshQueued.current = false; return; }
+    if (locked.current || disabledRef.current) { refreshQueued.current = true; return; }
+    refreshQueued.current = false;
+    void perform('skills.list', {}, value => setInventory(value));
+  };
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
-  useEffect(() => { if (active) void refreshRef.current(); }, [active, workspacePath]);
+  useEffect(() => {
+    if (active) refreshRef.current();
+    else refreshQueued.current = false;
+  }, [active, disabled, workspacePath]);
 
   const importSkill = (file: boolean) => perform('skills.import', async () => {
     const selected = await open(file

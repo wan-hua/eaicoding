@@ -165,12 +165,7 @@ fn plan_native_paths(
                 &project,
                 argument(&args, "outputPath")?.as_deref(),
             )?;
-            paths.push(set_path(
-                &mut args,
-                "outputPath",
-                Some(output),
-                &base,
-            )?);
+            paths.push(set_path(&mut args, "outputPath", Some(output), &base)?);
         }
         "export_efile_to_ecode" => {
             let source = set_path(&mut args, "sourcePath", None, &base)?;
@@ -427,11 +422,20 @@ mod tests {
     fn window_edits_protect_only_the_exact_xml_and_preserve_the_plan() {
         let f = Fixture::new();
         let operations = json!([{"op":"delete","target":{"name":"B"}}]);
-        let plan = f.plan("edit_window_controls_for_agent", json!({
-            "filePath":"src/main.xml", "expectedHash":"a".repeat(64),
-            "operations":operations, "dryRun":false
-        }), true).unwrap();
-        assert_eq!(plan.paths, vec![f.0.join("src").join("main.xml").to_string_lossy()]);
+        let plan = f
+            .plan(
+                "edit_window_controls_for_agent",
+                json!({
+                    "filePath":"src/main.xml", "expectedHash":"a".repeat(64),
+                    "operations":operations, "dryRun":false
+                }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            plan.paths,
+            vec![f.0.join("src").join("main.xml").to_string_lossy()]
+        );
         assert_eq!(plan.args["operations"], operations);
         assert_eq!(plan.args["expectedHash"], "a".repeat(64));
         assert_eq!(std::fs::read_dir(&f.0).unwrap().count(), 0);

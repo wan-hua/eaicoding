@@ -172,6 +172,8 @@ export interface ToolCall {
 /** Result of executing a tool call. */
 export interface ToolResult {
   outputRef?: ToolOutputReference;
+  /** UI resource supplied by the MCP server for an optional isolated viewer. */
+  mcpApp?: { serverId: string; toolName: string; resourceUri: string };
   /** Keep the full observation when durable archival fails. */
   outputArchiveFailed?: boolean;
   /** Exact successful native mutation; UI only, excluded from model observations. */
@@ -269,12 +271,17 @@ export interface SubagentSnapshot {
   name: string;
   parent: string;
   description: string;
+  /** Original delegated request, retained so a user can explicitly restart this task. */
+  prompt?: string;
   status: 'running' | 'completed' | 'error' | 'aborted' | 'needs_input';
   startedAt: number;
   endedAt?: number;
   result?: string;
   toolCallCount: number;
   currentStatus?: string;
+  completedSteps?: { index: number; finishReason: AgentStep['finishReason']; toolNames: string[]; failedTools: string[] }[];
+  changedFiles?: string[];
+  pendingCalls?: { callId: string; toolName: string; paths: string[] }[];
 }
 
 /** Full agent execution trace, persisted on the assistant message. */

@@ -129,13 +129,35 @@ try {
   assert(!runtime.scopes.has('aborted-open'));
   console.log('PASS production prepareExtensions: open/skills failures, skills/MCP cancellation, original errors, cleanup failure context and complete scope revocation');
   await operate({ operation: 'scope.update', scopeId: 'workspace', permissionMode: 'workspace-write' });
-  let nativeWrites = 0, approvals = 0; const events = [];
+  let nativeWrites = 0, approvals = 0, nativePermitSequence = 0; const events = [];
+  const nativePermitRequests = new Map();
+  let ecodeMap;
+  const assertNativeReadPermit = (args, command) => {
+    assert(args.agentPermission, `${command} must carry an Agent permission`);
+    assert(args.commandId, `${command} must carry a one-use native permit`);
+    const permit = nativePermitRequests.get(args.commandId);
+    assert(permit, `${command} must have requested its native permit first`);
+    assert.equal(permit.command, command);
+    assert.equal(permit.scopeId, args.agentPermission.scopeId);
+    assert.equal(permit.callId, args.agentPermission.callId);
+    const { agentPermission, commandId, requestId, ...payload } = args;
+    assert.deepEqual(permit.payload, payload);
+  };
   const noScopeTargets = new Set();
   mockIPC(async (command, args) => {
-    if (command === 'agent_runtime_request') { events.push(args.input.operation); return operate(args.input); }
+    if (command === 'agent_runtime_request') {
+      events.push(args.input.operation);
+      if (args.input.operation === 'scope.command.open') {
+        const commandId = `mock-native-${++nativePermitSequence}`;
+        nativePermitRequests.set(commandId, args.input);
+        return { commandId };
+      }
+      return operate(args.input);
+    }
     if (command === 'write_text_file') {
       let target;
       if (args.agentPermission) {
+        assert(args.commandId, 'scoped native writes must carry a one-use command permit');
         const input = { scopeId: args.agentPermission.scopeId, agentPermission: args.agentPermission };
         const call = runtime.call(input); assert(call && !call.readOnly);
         target = await runtime.checkPath(input, args.filePath, true);
@@ -146,14 +168,26 @@ try {
       nativeWrites++; await writeFile(target, args.content); return { path: target, bytes: Buffer.byteLength(args.content) };
     }
     if (command === 'read_text_file_for_agent') {
+      if (args.agentPermission) assertNativeReadPermit(args, command);
       try {
         const content = await readFile(args.filePath, 'utf8');
-        return { path: args.filePath, content, encoding: 'utf-8', bytes: Buffer.byteLength(content), truncated: false, code_hash: createHash('sha256').update(content).digest('hex') };
+        const startChar = args.startChar ?? 0;
+        const page = content.slice(startChar, startChar + (args.maxChars ?? content.length));
+        return { path: args.filePath, content: page, encoding: 'utf-8', bytes: Buffer.byteLength(content), truncated: startChar + page.length < content.length, code_hash: createHash('sha256').update(content).digest('hex'), start_char: startChar, returned_chars: page.length, total_chars: content.length, next_start_char: startChar + page.length < content.length ? startChar + page.length : null, total_lines: content.split(/\r?\n/).length };
       } catch (error) { if (error.code === 'ENOENT') throw new Error('not_found: ' + args.filePath); throw error; }
+    }
+    if (command === 'summarize_ecode_project_for_agent') {
+      assertNativeReadPermit(args, command);
+      return structuredClone(ecodeMap);
+    }
+    if (command === 'search_jingyi_module_rust') {
+      assertNativeReadPermit(args, command);
+      return { query: args.query, count: 0, matches: [] };
     }
     if (command === 'read_project_snapshot') return JSON.parse(await readFile(args.request.snapshotPath, 'utf8'));
     if (command === 'restore_project_snapshot') {
       assert(args.agentPermission, 'restores must carry the trusted permission context');
+      assert(args.commandId, 'restores must carry a one-use command permit');
       const input = { scopeId: args.agentPermission.scopeId, agentPermission: args.agentPermission };
       const call = runtime.call(input); assert(call && !call.readOnly);
       assert.equal(args.request.workflowId, 'fixture');
@@ -169,6 +203,34 @@ try {
   let mode = 'workspace-write';
   const ctx = { sessionId: null, userInput: 'fixture', allowDialog: false, workspaceRoot: workspace, scopeId: 'workspace', resolvePermissionMode: () => mode, requestPermissionApproval: async () => { approvals++; return false; } };
   const insideFile = path.join(workspace, 'inside.txt'), outsideFile = path.join(outside, 'registry.txt');
+  const ecodeDir = path.join(workspace, 'ecode-project'), ecodeSource = path.join(ecodeDir, 'src', 'main.txt');
+  await mkdir(path.dirname(ecodeSource), { recursive: true });
+  await writeFile(ecodeSource, '子程序 入口');
+  ecodeMap = {
+    success: true, ecode_dir: ecodeDir, source_file_count: 1, skipped_module_file_count: 0,
+    support_libraries: [], assemblies: [], entrypoints: [], recommended_read_order: [],
+    source_files: [{ path: ecodeSource, relative_path: 'src/main.txt', kind: '普通程序集', chars: 7, lines: 1, support_libraries: [], assembly: null, assembly_variables: [], subprograms: [] }],
+    summary: 'fixture',
+  };
+  for (const toolName of ['analyze_ecode_project', 'inspect_ecode_context']) {
+    const permitCount = nativePermitRequests.size;
+    const result = await api.executeTool(toolName, `permission-${toolName}`, {
+      ecode_dir: ecodeDir, include_modules: false, max_files: 1,
+      ...(toolName === 'inspect_ecode_context' ? { max_snippets: 1 } : {}),
+    }, ctx);
+    assert.equal(result.ok, true, result.error);
+    const nativeCalls = [...nativePermitRequests.values()].slice(permitCount);
+    assert(nativeCalls.some(call => call.command === 'summarize_ecode_project_for_agent' && call.payload.maxFiles === 0));
+    assert(nativeCalls.some(call => call.command === 'read_text_file_for_agent' && call.payload.filePath === ecodeSource));
+  }
+  console.log('PASS ECode analysis and context reads carry scoped native permits');
+  const jingyiPermitCount = nativePermitRequests.size;
+  const jingyiSearch = await api.executeTool('search_jingyi_module', 'jingyi-permission', { query: '网页_访问', limit: 4 }, ctx);
+  assert.equal(jingyiSearch.ok, true, jingyiSearch.error);
+  const jingyiNativeCall = [...nativePermitRequests.values()].slice(jingyiPermitCount).find(call => call.command === 'search_jingyi_module_rust');
+  assert(jingyiNativeCall);
+  assert.deepEqual(jingyiNativeCall.payload, { query: '网页_访问', limit: 4 });
+  console.log('PASS Jingyi knowledge search carries its scoped native permit');
   assert.equal((await api.executeTool('save_text_file', 'inside', { path: insideFile, content: 'inside' }, ctx)).ok, true);
   assert.equal(approvals, 0); assert.equal(await readFile(insideFile, 'utf8'), 'inside');
   assert.equal((await api.executeTool('save_text_file', 'outside-denied', { path: outsideFile, content: 'denied' }, ctx)).ok, false);

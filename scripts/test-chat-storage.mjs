@@ -40,9 +40,14 @@ async function reset() {
   assert.equal(timers.size, 0);
 }
 
-test('500ms coalescing performs no serialization or historical-message clones before flush', async () => {
+test('500ms coalescing performs no serialization or deep message clones before flush', async () => {
   const historical = Array.from({ length: 24 }, (_, index) => ({ ...session('history-' + index), messages: Array.from({ length: 18 }, (_, message) => ({ id: 'm-' + message, role: 'assistant', content: 'history'.repeat(800), timestamp: 1 })) }));
   let active = session('active', '');
+  active.messages[0].agentTrace = { goal: 'large trace', steps: Array.from({ length: 80 }, (_, index) => ({
+    index: index + 1, assistantText: '', toolCalls: [{ id: 'call-' + index, name: 'read_file', arguments: {} }],
+    toolResults: [{ toolCallId: 'call-' + index, toolName: 'read_file', ok: true, content: { stdout: 'bulk'.repeat(1024) }, durationMs: 1 }],
+    finishReason: 'tool_call', startedAt: 1, endedAt: 2,
+  })), finalAnswer: '', outcome: 'running', startedAt: 1, endedAt: 0, toolCallCount: 80 };
   await api.splitChatJsonStorage.setItem(CHAT, envelope([active, ...historical])); calls.length = 0;
   api.setChatPersistThrottling(true);
   const json = spyJson(), originalClone = structuredClone; let messageClones = 0;
@@ -52,8 +57,8 @@ test('500ms coalescing performs no serialization or historical-message clones be
       active = { ...active, updatedAt: index, messages: [{ ...active.messages[0], content: 'token '.repeat(index) }] };
       await api.splitChatJsonStorage.setItem(CHAT, envelope([active, ...historical]));
     }
-    assert.equal(json.values.length, 0); assert.equal(messageClones, 90); assert.equal(calls.length, 0); assert.equal(timers.size, 1);
-    globalThis.structuredClone = originalClone; fireTimers(); await api.flushChatStorage();
+    assert.equal(json.values.length, 0); assert.equal(messageClones, 0); assert.equal(calls.length, 0); assert.equal(timers.size, 1);
+    fireTimers(); assert.equal(messageClones, 1, 'flush snapshots only the changed assistant message'); await api.flushChatStorage();
     assert.deepEqual(json.values.filter(value => value?.messages).map(value => value.id), ['active']);
     assert(!json.values.some(value => value?.state?.sessions), 'No entire-store stringify');
     assert.deepEqual(calls.filter(call => call.op === 'set').map(call => call.key), [sessionKey('active')]);

@@ -131,8 +131,8 @@ async function writeSplitState(value: PersistedChatState): Promise<void> {
 // ---------------------------------------------------------------------------
 // Write throttling.
 //
-// The object adapter coalesces before JSON.stringify, so streaming only
-// serializes dirty sessions at most once per THROTTLE_MS. Non-streaming writes
+// The object adapter coalesces before deep capture/JSON.stringify, so streaming
+// snapshots dirty sessions at most once per THROTTLE_MS. Non-streaming writes
 // remain immediate. All paths share one chain, including delete and migration.
 // ---------------------------------------------------------------------------
 
@@ -180,7 +180,7 @@ export function flushChatStorage(): Promise<void> {
   if (pendingValue !== null) {
     const value = pendingValue;
     pendingValue = null;
-    return enqueueWrite(value);
+    return enqueueWrite(captureState(value));
   }
   return writeChain;
 }
@@ -239,19 +239,19 @@ async function readChatState(): Promise<PersistedChatState | null> {
   return null;
 }
 function scheduleState(value: PersistedChatState): Promise<void> {
-  // Never retain the caller's mutable wrapper/arrays across an await or timer.
-  const snapshot = captureState(value);
-  if (!throttlingEnabled) return enqueueWrite(snapshot);
+  // Non-streaming callers need an immutable snapshot before their first await.
+  if (!throttlingEnabled) return enqueueWrite(captureState(value));
   // Streaming path: keep only the newest value; flush at most every
-  // THROTTLE_MS. setChatPersistThrottling(false) flushes the tail.
-  pendingValue = snapshot;
+  // THROTTLE_MS. Capture at flush, not on every token. The latest Zustand
+  // wrapper/arrays are immutable; setChatPersistThrottling(false) flushes it.
+  pendingValue = value;
   if (flushTimer === null) {
     flushTimer = setTimeout(() => {
       flushTimer = null;
       if (pendingValue !== null) {
         const next = pendingValue;
         pendingValue = null;
-        void enqueueWrite(next).catch(() => {});
+        void enqueueWrite(captureState(next)).catch(() => {});
       }
     }, THROTTLE_MS);
   }

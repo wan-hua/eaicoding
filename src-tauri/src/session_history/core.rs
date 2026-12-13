@@ -424,6 +424,10 @@ pub(super) struct History {
     head: Option<String>,
 }
 impl History {
+    pub(super) fn workspace_root(&self) -> &str {
+        &self.state.workspace_root
+    }
+
     pub(super) fn open(data_root: &Path, workspace_root: &str) -> Result<Self> {
         let workspace = if workspace_root.trim().is_empty() {
             String::new()
@@ -1407,23 +1411,167 @@ pub(super) fn roots(data_root: &Path) -> (Vec<Value>, bool) {
     (sessions, complete)
 }
 
-/// Resolve the private repository location without initializing or modifying it.
-pub(super) fn snapshot_repository_path(data_root: &Path, workspace_root: &str) -> Result<String> {
+/// Resolve the private workspace history directory without creating it.
+pub(super) fn workspace_history_directory(
+    data_root: &Path,
+    workspace_root: &str,
+) -> Result<PathBuf> {
     if workspace_root.is_empty() {
         return Err("history_invalid_workspace".into());
     }
-    let workspace = path_text(&canonical_target(Path::new(workspace_root))?)?;
+    let workspace = canonical_target(Path::new(workspace_root))?;
+    if workspace.exists() && !workspace.is_dir() {
+        return Err("history_invalid_workspace: 工作区不是目录".into());
+    }
+    let workspace = path_text(&workspace)?;
     let key = if cfg!(windows) {
         workspace.to_lowercase()
     } else {
         workspace
     };
+    let history = canonical_target(&data_root.join("history"))?;
+    let directory = canonical_target(&history.join(digest(key.as_bytes())))?;
+    if !directory
+        .parent()
+        .is_some_and(|parent| same_path(parent, &history))
+    {
+        return Err("history_invalid_repository".into());
+    }
+    Ok(directory)
+}
+
+/// Remove only the hashed app-local history directory for this workspace.
+fn workspace_history_directory_exists(directory: &Path) -> Result<bool> {
+    match fs::symlink_metadata(directory) {
+        Ok(meta) if is_link(&meta) => {
+            Err(error("history_symlink_unsupported", directory.display()))
+        }
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(error("history_invalid_repository", directory.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(error("history_stat_failed", e)),
+    }
+}
+
+pub(super) fn preflight_delete_workspace_data(
+    data_root: &Path,
+    workspace_root: &str,
+) -> Result<()> {
+    workspace_history_directory_exists(&workspace_history_directory(data_root, workspace_root)?)?;
+    Ok(())
+}
+
+pub(super) fn delete_workspace_data(data_root: &Path, workspace_root: &str) -> Result<()> {
+    let directory = workspace_history_directory(data_root, workspace_root)?;
+    if workspace_history_directory_exists(&directory)? {
+        fs::remove_dir_all(&directory).map_err(|e| error("history_workspace_delete_failed", e))
+    } else {
+        Ok(())
+    }
+}
+
+/// Resolve the private repository location without initializing or modifying it.
+pub(super) fn snapshot_repository_path(data_root: &Path, workspace_root: &str) -> Result<String> {
     path_text(&canonical_target(
-        &data_root
-            .join("history")
-            .join(digest(key.as_bytes()))
-            .join("repo.git"),
+        &workspace_history_directory(data_root, workspace_root)?.join("repo.git"),
     )?)
+}
+
+#[cfg(test)]
+mod workspace_deletion_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deletes_only_the_target_workspace_data_and_keeps_project_files() {
+        let temporary = std::env::temp_dir().join(format!(
+            "eaicoding-workspace-delete-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let workspace = temporary.join("workspace");
+        let other_workspace = temporary.join("other-workspace");
+        let data_root = temporary.join("app-local");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&other_workspace).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        let alias = workspace.join(".");
+        assert_eq!(
+            workspace_history_directory(&data_root, workspace.to_str().unwrap()).unwrap(),
+            workspace_history_directory(&data_root, alias.to_str().unwrap()).unwrap()
+        );
+        let project_file = workspace.join("project.txt");
+        fs::write(&project_file, b"project data").unwrap();
+        let target_data =
+            workspace_history_directory(&data_root, workspace.to_str().unwrap()).unwrap();
+        let other_data =
+            workspace_history_directory(&data_root, other_workspace.to_str().unwrap()).unwrap();
+        fs::create_dir_all(&target_data).unwrap();
+        fs::create_dir_all(&other_data).unwrap();
+        fs::write(target_data.join("history.bin"), b"target").unwrap();
+        fs::write(other_data.join("history.bin"), b"other").unwrap();
+
+        delete_workspace_data(&data_root, workspace.to_str().unwrap()).unwrap();
+        delete_workspace_data(&data_root, workspace.to_str().unwrap()).unwrap();
+
+        assert!(!target_data.exists());
+        assert!(other_data.join("history.bin").exists());
+        assert_eq!(fs::read(project_file).unwrap(), b"project data");
+        let _ = fs::remove_dir_all(temporary);
+    }
+
+    #[test]
+    fn batch_delete_preflight_rejects_later_pending_work_without_mutating_history() {
+        let temporary = std::env::temp_dir().join(format!(
+            "eaicoding-workspace-preflight-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let workspace = temporary.join("workspace");
+        let data_root = temporary.join("app-local");
+        fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("protected.txt");
+        fs::write(&target, b"before").unwrap();
+        let workspace_root = workspace.to_string_lossy().into_owned();
+        let first_id = "first-session".to_owned();
+        let second_id = "second-session".to_owned();
+        let mut history = History::open(&data_root, &workspace_root).unwrap();
+        let first_checkpoint = history
+            .checkpoint(&first_id, "first-message", json!({"id": first_id}))
+            .unwrap();
+        let second_checkpoint = history
+            .checkpoint(&second_id, "second-message", json!({"id": second_id}))
+            .unwrap();
+        history
+            .prepare(
+                &second_id,
+                &second_checkpoint,
+                "unfinished-operation",
+                &[target.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        let original_head = history.head.clone();
+        drop(history);
+
+        let error = preflight_delete_sessions(&data_root, &[first_id.clone(), second_id.clone()])
+            .unwrap_err();
+        assert!(error.contains("history_operation_unfinished"));
+        let history = History::open(&data_root, &workspace_root).unwrap();
+        assert_eq!(history.head, original_head);
+        assert!(history
+            .state
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.id == first_checkpoint));
+        assert!(history.state.checkpoints.iter().any(|checkpoint| {
+            checkpoint.id == second_checkpoint
+                && checkpoint
+                    .operations
+                    .iter()
+                    .any(|operation| operation.after.is_none())
+        }));
+        let _ = fs::remove_dir_all(temporary);
+    }
 }
 
 /// Workflow raw blobs use real tree entries and a dedicated, immutable workflow ref.
@@ -1586,7 +1734,7 @@ pub(super) fn pending_restores(data_root: &Path) -> (Vec<PendingRestore>, bool) 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct InterruptedCheckpoint {
-    workspace_root: String,
+    pub(super) workspace_root: String,
     pub(super) session_id: String,
     checkpoint_id: String,
 }
@@ -1676,6 +1824,13 @@ mod deletion;
 /// Delete one Session from all private workspace repositories without recovering or modifying workspace files.
 pub(super) fn delete_session(data_root: &Path, session_id: &str) -> Result<()> {
     deletion::delete_session(data_root, session_id)
+}
+
+pub(super) fn preflight_delete_sessions(data_root: &Path, session_ids: &[String]) -> Result<()> {
+    for session_id in session_ids {
+        deletion::preflight_delete_session(data_root, session_id)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

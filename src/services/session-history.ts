@@ -40,6 +40,38 @@ export async function deleteSessionHistory(sessionId: string): Promise<void> {
   });
 }
 
+/** Remove all app-local history files owned by a workspace after its sessions are deleted. */
+export async function deleteWorkspaceHistory(workspaceRoot: string, sessionIds: string[]): Promise<void> {
+  if (!workspaceRoot.trim()) throw new Error('删除工作区历史需要有效的工作区路径');
+  await serializeHistory(async () => {
+    assertWorkspaceHistoryIdle(workspaceRoot, sessionIds);
+    await invoke('session_history_delete_workspace', { request: { workspaceRoot, sessionIds } });
+    for (const sessionId of sessionIds) {
+      active.delete(sessionId);
+      interrupted.delete(sessionId);
+    }
+    changed();
+  });
+}
+
+/** Check every session and native history repository before deleting any workspace data. */
+export async function preflightWorkspaceHistoryDeletion(workspaceRoot: string, sessionIds: string[]): Promise<void> {
+  if (!workspaceRoot.trim()) throw new Error('删除工作区历史需要有效的工作区路径');
+  await serializeHistory(async () => {
+    assertWorkspaceHistoryIdle(workspaceRoot, sessionIds);
+    await invoke('session_history_preflight_workspace_delete', { request: { workspaceRoot, sessionIds } });
+  });
+}
+
+function assertWorkspaceHistoryIdle(workspaceRoot: string, sessionIds: string[]): void {
+  const root = historyPath(workspaceRoot);
+  if ([...active.values()].some(context => historyPath(context.workspaceRoot) === root)
+    || [...scopeHistory.values()].some(context => historyPath(context.workspaceRoot) === root
+      || sessionIds.includes(context.sessionId))) {
+    throw new Error('工作区仍有未完成的文件操作，请等待结束后重试删除。');
+  }
+}
+
 export async function captureSessionCheckpoint(session: ChatSession | (() => ChatSession), workspaceRoot: string, messageId: string, draft?: HistoryDraft): Promise<HistoryContext> {
   const stableDraft = draft && structuredClone(draft);
   return serializeHistory(async () => {
@@ -213,12 +245,17 @@ export function invokeHistoryNative<T>(command: string, args: Record<string, unk
     const targets = uncoveredHistoryPaths(context, resolved.paths);
     if (resolved.paths.length && !targets.length) return action(resolved.args, true);
     const request = { ...context, operationId: crypto.randomUUID(), paths: targets };
-    await invoke('session_history_prepare', { request });
+    let prepared = false;
     let definitelyUnchanged = false;
     let dispatched = false;
     // Finish a protected file operation before recording its final bytes, even if
     // the model run is stopped. The native tools retain their own finite timeouts.
-    try { signal?.throwIfAborted(); dispatched = true; return await action(resolved.args, true); }
+    try {
+      await invoke('session_history_prepare', { request });
+      prepared = true;
+      signal?.throwIfAborted(); dispatched = true;
+      return await action(resolved.args, true);
+    }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       definitelyUnchanged = !dispatched
@@ -227,8 +264,10 @@ export function invokeHistoryNative<T>(command: string, args: Record<string, unk
           && /^(?:conflict:|expected_hash_required:|not_found:|源码已变化|SEARCH|匹配|缺少)/.test(message);
       throw error;
     } finally {
-      await invoke(definitelyUnchanged ? 'session_history_cancel_operation' : 'session_history_complete', { request });
-      changed();
+      if (prepared) {
+        await invoke(definitelyUnchanged ? 'session_history_cancel_operation' : 'session_history_complete', { request });
+        changed();
+      }
     }
   });
 }

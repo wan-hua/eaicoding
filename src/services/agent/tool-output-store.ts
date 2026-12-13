@@ -97,7 +97,7 @@ export function archiveToolOutput(scope: string, runId: string, result: ToolResu
   // Snapshot before awaiting; later runner metadata or payload mutations cannot alter this write.
   const { outputRef: _reference, outputArchiveFailed: _failed, ...original } = result;
   const body = JSON.stringify(original, null, 2);
-  if (typeof result.ok !== 'boolean' || !Number.isFinite(result.durationMs) || !Object.prototype.hasOwnProperty.call(JSON.parse(body), 'content')) throw new TypeError('ToolResult must have a JSON serializable content and a valid status');
+  if (typeof result.ok !== 'boolean' || !Number.isFinite(result.durationMs) || !Object.prototype.hasOwnProperty.call(original, 'content') || original.content === undefined) throw new TypeError('ToolResult must have a JSON serializable content and a valid status');
   return serialized(scope, async () => {
     const reference: ToolOutputReference = { ref: await referenceId(scope, runId, original.toolCallId), bytes: encoder.encode(body).byteLength, sha256: await digest(body), lineCount: lineCount(body) };
     const candidate: StoredOutput = { version: 1, scope, runId, toolCallId: original.toolCallId, toolName: original.toolName, body, reference };

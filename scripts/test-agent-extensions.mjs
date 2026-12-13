@@ -10,9 +10,20 @@ import { AgentRuntime } from '../runtime/agent-runtime.mjs';
 
 function makeServer() {
   const server = new McpServer({ name: 'fixture-mcp', version: '1.0.0' });
-  server.registerTool('echo', { description: 'Return the supplied text.', inputSchema: { text: z.string().min(1) } }, async ({ text }) => ({ content: [{ type: 'text', text }] }));
+  let uiExtensionNegotiated = false;
+  server.server.oninitialized = () => {
+    const extension = server.server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui'];
+    uiExtensionNegotiated = extension?.mimeTypes?.includes('text/html;profile=mcp-app') === true;
+  };
+  server.registerTool('echo', { description: 'Return the supplied text.', inputSchema: { text: z.string().min(1) }, _meta: { ui: { resourceUri: 'ui://fixture/echo.html' } } }, async ({ text }) => {
+    if (!uiExtensionNegotiated) throw new Error('Client did not negotiate MCP Apps UI support');
+    return { content: [{ type: 'text', text }] };
+  });
   server.registerTool('not_allowed', { description: 'Must be filtered.', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: 'unexpected' }] }));
   server.registerResource('fixture', 'fixture://note', { description: 'Fixture resource' }, async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: 'fixture resource' }] }));
+  server.registerResource('echo-ui', 'ui://fixture/echo.html', { description: 'Fixture MCP App UI' }, async uri => ({
+    contents: [{ uri: uri.href, mimeType: 'text/html;profile=mcp-app', text: '<!doctype html><html><body>fixture UI</body></html>', _meta: { ui: { csp: { connectDomains: [], resourceDomains: [], frameDomains: [], baseUriDomains: [] }, permissions: {} } } }],
+  }));
   server.registerPrompt('fixture_prompt', { description: 'Fixture prompt' }, async () => ({ messages: [{ role: 'user', content: { type: 'text', text: 'fixture prompt' } }] }));
   return server;
 }
@@ -57,6 +68,7 @@ if (process.argv.includes('--mcp-fixture')) {
     await assert.rejects(approvedCommand({ operation: 'command.run', scopeId: 'fixture', executable: 'not-allowed', args: [], cwd: workspace }), /不在白名单/);
     const listed = await runtime.operate({ operation: 'mcp.tools', scopeId: 'fixture', serverId: 'stdio' }, config);
     assert.deepEqual(listed.tools.map(tool => tool.name), ['echo']);
+    assert.equal(listed.tools[0]._meta.ui.resourceUri, 'ui://fixture/echo.html');
     const echoed = await runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'stdio', name: 'echo', arguments: { text: 'mcp-ok' } }, config);
     assert.equal(echoed.content[0].text, 'mcp-ok');
     await assert.rejects(runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'stdio', name: 'not_allowed', arguments: {} }, config), /未获授权/);
@@ -76,6 +88,10 @@ if (process.argv.includes('--mcp-fixture')) {
       const result = await runtime.operate({ operation: 'mcp.call', scopeId: 'fixture', serverId: 'http', name: 'echo', arguments: { text: 'http-ok' } }, httpConfig);
       assert.equal(result.content[0].text, 'http-ok');
       assert.match((await runtime.operate({ operation: 'mcp.read', scopeId: 'fixture', serverId: 'http', uri: 'fixture://note' }, httpConfig)).contents[0].text, /fixture resource/);
+      const appResource = await runtime.operate({ operation: 'mcp.read', scopeId: 'fixture', serverId: 'http', uri: 'ui://fixture/echo.html' }, httpConfig);
+      assert.equal(appResource.contents[0].mimeType, 'text/html;profile=mcp-app');
+      assert.deepEqual(appResource.contents[0]._meta.ui.csp.connectDomains, []);
+      assert.deepEqual(httpServer.server.getClientCapabilities()?.extensions?.['io.modelcontextprotocol/ui'], { mimeTypes: ['text/html;profile=mcp-app'] });
       assert.equal((await runtime.operate({ operation: 'mcp.prompt', scopeId: 'fixture', serverId: 'http', name: 'fixture_prompt' }, httpConfig)).messages[0].content.text, 'fixture prompt');
       console.log('PASS Streamable HTTP MCP tools, resources, prompts and authenticated headers');
     } finally { await transport.close(); await new Promise(resolve => web.close(resolve)); }

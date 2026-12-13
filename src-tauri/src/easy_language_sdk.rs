@@ -91,7 +91,10 @@ fn path_string(path: &Path) -> String {
 /// The bundled tree is the only environment the app compiles against; a user
 /// installation is merged into it by `env_sync`. `override_path` exists for
 /// diagnostics (tests, manual probing) and is never fed from settings.
-fn resolve_root(override_path: Option<String>, bundled: Option<PathBuf>) -> (PathBuf, &'static str) {
+fn resolve_root(
+    override_path: Option<String>,
+    bundled: Option<PathBuf>,
+) -> (PathBuf, &'static str) {
     if let Some(path) = override_path
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -498,7 +501,9 @@ fn probe_environment(root: PathBuf, root_source: &str) -> EasyLanguageEnvProbe {
         tools,
         lib_dir: lib_dir.exists().then(|| path_string(&lib_dir)),
         ecom_dir: ecom_dir.exists().then(|| path_string(&ecom_dir)),
-        static_lib_dir: static_lib_dir.exists().then(|| path_string(&static_lib_dir)),
+        static_lib_dir: static_lib_dir
+            .exists()
+            .then(|| path_string(&static_lib_dir)),
         warnings,
         sync_source: sync.as_ref().and_then(|report| report.source.clone()),
         sync_finished_at_ms: sync.as_ref().map(|report| report.finished_at_ms),
@@ -541,14 +546,10 @@ mod tests {
 
     #[test]
     fn bundled_root_wins_unless_a_diagnostic_override_is_explicit() {
-        let bundled = std::env::temp_dir().join(format!(
-            "eaicoding-root-bundled-{}",
-            rand::random::<u64>()
-        ));
-        let local = std::env::temp_dir().join(format!(
-            "eaicoding-root-local-{}",
-            rand::random::<u64>()
-        ));
+        let bundled =
+            std::env::temp_dir().join(format!("eaicoding-root-bundled-{}", rand::random::<u64>()));
+        let local =
+            std::env::temp_dir().join(format!("eaicoding-root-local-{}", rand::random::<u64>()));
         fs::create_dir_all(&bundled).unwrap();
         fs::create_dir_all(&local).unwrap();
 
@@ -567,10 +568,7 @@ mod tests {
         assert_eq!(root, local);
 
         // Diagnostics may still point the scan at a fixture directory.
-        let (root, source) = resolve_root(
-            Some(local.to_string_lossy().into_owned()),
-            None,
-        );
+        let (root, source) = resolve_root(Some(local.to_string_lossy().into_owned()), None);
         assert_eq!(source, "override");
         assert_eq!(root, local);
 

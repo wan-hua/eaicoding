@@ -55,9 +55,10 @@ dist/
 
 | 改动范围 | 按需命令 | 核对重点 |
 | --- | --- | --- |
-| Agent 循环、选型、诊断和模型错误 | `npm run test:agent-runtime`<br>`npm run test:agent-choice`<br>`npm run test:agent-epl`<br>`npm run test:llm-errors` | 工具协议、重放、模型自主结束、错误分类、重试和取消。 |
+| Agent 循环、选型、诊断和模型错误 | `npm run test:agent-runtime`<br>`npm run test:agent-choice`<br>`npm run test:agent-epl`<br>`npm run test:llm-errors`<br>`npm run test:build-diagnostics` | 工具协议、重放、模型自主结束、错误分类、重试和取消；ecl 结构化诊断在构建与闭环报告中的透传。 |
+| 易语言工程分析 | `npm run test:ecode-analysis`<br>`npm run test:ecode-impact` | 源码分页和覆盖率、依赖、窗口事件、词法调用候选及输出预算。 |
 | 上下文、归档和恢复 | `npm run test:context-compaction`<br>`npm run test:context-injection`<br>`npm run test:manual-compaction`<br>`npm run test:tool-output-store`<br>`npm run test:tool-output-compaction`<br>`npm run test:turn-folding` | Token 预算、指令注入、交接摘要、完整工具组、归档身份、事务失败和检查点恢复。浏览器 IndexedDB 另见下节。 |
-| Skills、MCP 与会话权限 | `npm run test:agent-extensions`<br>`npm run test:session-permissions` | 资源路径、命令白名单、Schema、权限变化、MCP 工具及资源/提示。 |
+| Skills、MCP 与会话权限 | `npm run test:agent-extensions`<br>`npm run test:mcp-apps`<br>`npm run test:mcp-apps-ui`<br>`npm run test:session-permissions` | 资源路径、命令白名单、Schema、权限变化、MCP App 能力协商、沙箱消息和只读工具代理。 |
 | 目标、计划与 Timeline | `npm run test:workflow`<br>`npm run test:timeline`<br>`npm run test:timeline-host` | 自动续跑授权、计划审批、任务树、暂停边界、幂等和报告。 |
 | 模型配置与认证 | `npm run test:model-providers`<br>`npm run test:model-auth` | 协议、思考等级、自定义头、加密持久化、授权刷新和本地运行时；详细范围见[模型认证](model-authentication.md)。 |
 | 模块、支持库、结构化输出和检索 | `npm run test:module-parser`<br>`npm run test:fne-module-parser`<br>`npm run test:mcp-json`<br>`npm run test:parse-output`<br>`npm run test:agent-retrieval` | 模块解析、FNE 元数据、JSON 容错边界和接口检索证据。 |
@@ -77,18 +78,17 @@ cargo test --offline --locked --lib --manifest-path src-tauri/Cargo.toml
 
 ## 浏览器界面与 IndexedDB 验证
 
-可在临时目录安装 Playwright，避免修改项目锁文件：
+仓库锁定了 Node Playwright 版本。安装依赖后下载 Chromium 并运行浏览器回归：
 
 ```powershell
-npm install --prefix .tmp/browser-tools --no-save --package-lock=false playwright
-node .tmp/browser-tools/node_modules/playwright/cli.js install chromium
-$env:EAICODING_PLAYWRIGHT_MODULE = (Resolve-Path .tmp/browser-tools/node_modules/playwright/index.mjs).Path
+npm ci
+npx playwright install chromium
 npm run build
 npm run test:ui
 npm run test:tool-output-browser
 ```
 
-也可使用已有模块及系统 Edge：
+若要使用其他已有 Node Playwright 模块或系统 Edge：
 
 ```powershell
 $env:EAICODING_PLAYWRIGHT_MODULE = 'C:\tools\browser-tests\node_modules\playwright\index.mjs'

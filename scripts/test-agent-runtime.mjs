@@ -853,6 +853,13 @@ try {
     if (archiveRounds === 2) {
       const observation = JSON.parse(body.messages.findLast(message => message.role === "tool").content);
       archivedReference = observation.output_ref; assert(archivedReference?.ref);
+      const checkpoint = JSON.parse(globalThis.fixtureIdb.get('eaicoding-agent-execution:' + rawScope));
+      const journalResult = checkpoint.journal['archive-long'].result;
+      assert.equal(journalResult.outputRef.ref, archivedReference.ref);
+      assert.equal(journalResult.content.output_ref.ref, archivedReference.ref);
+      assert(!JSON.stringify(journalResult).includes(rawMarker), 'durable journal keeps the reference and bounded excerpt, not the original bulk output');
+      assert(!JSON.stringify(checkpoint.trace).includes(rawMarker), 'persisted trace keeps only the bounded excerpt');
+      assert(!JSON.stringify(checkpoint.conversation).includes(rawMarker), 'model conversation omits the archived middle');
       assert(!JSON.stringify(observation).includes(rawMarker), "the bounded prompt omits the middle but keeps its reference");
       const record = [...globalThis.fixtureIdb.values()].find(value => value?.reference?.ref === archivedReference.ref);
       const lines = record.body.split("\n"); const line = lines.findIndex(text => text.includes(rawMarker));

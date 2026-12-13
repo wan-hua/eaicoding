@@ -54,6 +54,9 @@ window.isTauri = true;
 window.fixtureEmit = emit;
 window.fixtureIpc = [];
 window.fixtureHistory = createSessionHistoryFixture({ storage: historyIdb });
+window.fixtureHistoryRequests = [];
+window.fixtureWorkspaceInstructionRoots = [];
+window.fixtureDeferDefaultWorkspace = new URLSearchParams(window.location.search).has('defer-default-workspace');
 window.fixtureRequests = [];
 window.fixtureStreams = new Map();
 window.fixtureEncryptedHeaders = new Map();
@@ -67,7 +70,10 @@ idbStorage.setItem = async (name, value) => {
 };
 mockIPC((cmd, args) => {
   window.fixtureIpc.push(cmd);
-  if (window.fixtureHistory.handles(cmd)) return window.fixtureHistory.invoke(cmd, args);
+  if (window.fixtureHistory.handles(cmd)) {
+    if (cmd === 'session_history_checkpoint') window.fixtureHistoryRequests.push(structuredClone(args.request));
+    return window.fixtureHistory.invoke(cmd, args);
+  }
   if (cmd === 'show_caption_menu') {
     window.fixtureCaptionRequest = { ...args, active: document.activeElement?.getAttribute('aria-label'), start: document.activeElement?.selectionStart, end: document.activeElement?.selectionEnd };
     return new Promise(resolve => { window.fixtureCloseCaption = resolve; });
@@ -160,9 +166,15 @@ mockIPC((cmd, args) => {
   if (cmd === 'reset_bundled_eroot') return { state: 'done', source: null, target: 'D:/fixture/eagent-tools/eroot', copied_files: 0, copied_bytes: 0,
     kept_files: 0, skipped_files: 0, warnings: [], message: null, finished_at_ms: Date.now() };
   if (cmd === 'collect_workspace_instructions') {
+    window.fixtureWorkspaceInstructionRoots.push(args.workspaceRoot);
     return { project_root: 'D:/fixture', workspace_root: args.workspaceRoot, files: [], oversized: [], notes: [] };
   }
-  if (cmd === 'default_workspace') return 'D:/fixture/workspace';
+  if (cmd === 'default_workspace') {
+    if (window.fixtureDeferDefaultWorkspace) return new Promise(resolve => {
+      window.fixtureResolveDefaultWorkspace = () => { window.fixtureDeferDefaultWorkspace = false; resolve('D:/fixture/workspace'); };
+    });
+    return 'D:/fixture/workspace';
+  }
   if (cmd === 'plugin:clipboard-manager|write_text') {
     if (window.fixtureFailNativeClipboard) throw new Error('fixture native clipboard unavailable');
     return navigator.clipboard.writeText(args.text);
@@ -422,7 +434,9 @@ try {
     assert.deepEqual(errors, []);
     console.log(`Workflow screenshots: ${screenshots}`);
   } else {
-  await page.goto(`http://127.0.0.1:${server.address().port}/`);
+  const startupWorkspaceRaceOnly = process.env.EAICODING_WORKSPACE_RACE_ONLY === "1";
+  const fixtureUrl = `http://127.0.0.1:${server.address().port}/`;
+  await page.goto(fixtureUrl + (startupWorkspaceRaceOnly ? "?defer-default-workspace" : ""));
   await page.getByTestId("deepseek-login").waitFor();
   await page.setViewportSize({ width: 600, height: 700 });
   assert.equal(await page.locator("#deepseek-key").count(), 0);
@@ -497,6 +511,32 @@ try {
   console.log(
     "PASS login-first gate, Harness 600x700 geometry, browser/copy actions, cancellation, failure/retry and account-to-workspace transition",
   );
+  if (startupWorkspaceRaceOnly) {
+    await page.waitForFunction(() => typeof window.fixtureResolveDefaultWorkspace === "function");
+    await page.evaluate(async () => {
+      window.fixtureChat.getState().clearAll();
+      await window.fixtureFlushChat();
+    });
+    await page.getByRole("textbox", { name: "消息输入框", exact: true }).fill("启动时序默认工作区回归");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await page.locator(".chat-run-status").waitFor();
+    await page.evaluate(() => window.fixtureResolveDefaultWorkspace());
+    await page.waitForFunction(() => window.fixtureRequests.length > 0);
+    const startupWorkspace = await page.evaluate(() => {
+      const checkpoint = window.fixtureHistoryRequests.at(-1);
+      const session = window.fixtureChat.getState().sessions.find(item => item.id === checkpoint?.sessionId);
+      return {
+        checkpointRoot: checkpoint?.workspaceRoot,
+        sessionRoot: session?.workspacePath,
+        instructionRoots: window.fixtureWorkspaceInstructionRoots,
+      };
+    });
+    assert.equal(startupWorkspace.checkpointRoot, "D:/fixture/workspace");
+    assert.equal(startupWorkspace.sessionRoot, "D:/fixture/workspace");
+    assert(startupWorkspace.instructionRoots.includes("D:/fixture/workspace"));
+    assert.deepEqual(errors, []);
+    console.log("PASS first send waits for the default workspace before checkpointing and running");
+  } else {
   assert.deepEqual(
     await page.locator(".harness-composer-send").evaluate((button) => {
       const rect = button.getBoundingClientRect(),
@@ -669,7 +709,7 @@ try {
   ]);
   await settingsDialog.getByRole('tab', { name: 'Agent', exact: true }).click();
   assert.equal(await settingsDialog.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).inputValue(), '600');
-  await settingsDialog.getByLabel('启用命令与测试工具', { exact: true }).check();
+  await settingsDialog.getByLabel('启用命令、交互终端与测试工具', { exact: true }).check();
   await settingsDialog.getByRole('button', { name: '保存设置', exact: true }).click();
   assert.equal(await page.evaluate(() => window.fixtureAgentSettings.commandsEnabled), true);
   await settingsDialog.getByRole('tab', { name: '扩展', exact: true }).click();
@@ -1865,7 +1905,7 @@ try {
     "reasoning replaces the generic waiting indicator",
   );
   await reasoningToggle.click();
-  await reply.locator(".dsh-reasoning-body").getByText("用户在打招呼。", { exact: true }).waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("用户在打招呼。"));
   await reasoningToggle.click();
   assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false");
   assert.equal(await reply.locator(".dsh-reasoning-body").count(), 1, "folding retains the reasoning DOM");
@@ -1876,7 +1916,7 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("等待用户提供具体需求。"));
   assert.equal(await reasoningToggle.getAttribute("aria-expanded"), "false", "new reasoning tokens preserve a manual fold");
   await reasoningToggle.click();
-  await reply.locator(".dsh-reasoning-body").getByText("等待用户提供具体需求。", { exact: true }).waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll(".dsh-reasoning-body")].at(-1)?.textContent.includes("等待用户提供具体需求。"));
   await page.screenshot({
     path: path.join(screenshots, "reasoning-streaming.png"),
     animations: "disabled",
@@ -2324,6 +2364,7 @@ try {
       content: "",
       isStreaming: true,
     });
+    window.fixtureLongCodeMessage = id;
     const viewport = document.querySelector(
       ".chat-message-scroll [data-radix-scroll-area-viewport]",
     );
@@ -2343,26 +2384,22 @@ try {
       { length: 35 },
       (_, i) => "const value" + i + ' = "窗口与事件处理";',
     ).join("\n");
-    let firstPre, firstLine;
     for (let i = 0; i < 12; i++) {
       code += "\nconst appended" + i + " = " + i + ";";
       state.updateMessage(sid, id, {
         content: "代码示例：\n\n```javascript\n" + code + "\n```",
       });
       await new Promise((resolve) => setTimeout(resolve, 240));
-      const response = document.querySelectorAll(".assistant-response");
-      const pre = response[response.length - 1].querySelector("pre");
-      if (i === 0) {
-        firstPre = pre;
-        firstLine = pre.querySelector(".line");
-      } else if (pre !== firstPre || pre.querySelector(".line") !== firstLine)
-        throw new Error("streaming highlighting replaced existing code lines");
+      const message = [...document.querySelectorAll("[data-message-id]")]
+        .find(element => element.getAttribute("data-message-id") === id);
+      if (!message?.textContent.includes("const appended" + i + " = " + i + ";"))
+        throw new Error("streaming text did not update");
+      if (message.querySelector(".assistant-response pre"))
+        throw new Error("streaming Markdown rendered before the message settled");
     }
-    state.updateMessage(sid, id, { isStreaming: false });
-    await new Promise((resolve) => setTimeout(resolve, 300));
     measuring = false;
     cancelAnimationFrame(frame);
-    return {
+    const streaming = {
       backwards: samples.filter(
         (sample, i) => i > 3 && sample.top < samples[i - 1].top - 1,
       ).length,
@@ -2371,6 +2408,15 @@ try {
       ).length,
       maxGap: Math.max(...samples.slice(4).map((sample) => sample.gap)),
     };
+    state.updateMessage(sid, id, { isStreaming: false });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const settledGap = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    return { ...streaming, settledGap };
+  });
+  await page.waitForFunction(() => {
+    const message = [...document.querySelectorAll("[data-message-id]")]
+      .find(element => element.getAttribute("data-message-id") === window.fixtureLongCodeMessage);
+    return message?.querySelectorAll(".assistant-response .source-card pre .line").length === 47;
   });
   assert.equal(
     streamLayout.backwards,
@@ -2387,6 +2433,7 @@ try {
     "the displayed frame must already follow the new line: " +
       JSON.stringify(streamLayout),
   );
+  assert(streamLayout.settledGap <= 1, "settled Markdown conversion must retain bottom follow: " + JSON.stringify(streamLayout));
   await viewport.evaluate((element) => {
     element.dispatchEvent(
       new WheelEvent("wheel", { deltaY: -24, bubbles: true }),
@@ -3838,6 +3885,7 @@ try {
     "PASS Chinese fence, source copy, wrap toggle, IDE toggle, light/dark rendering and no page errors",
   );
   console.log(`Screenshots: ${screenshots}`);
+  }
   }
 } catch (error) {
   if (page && !page.isClosed()) {

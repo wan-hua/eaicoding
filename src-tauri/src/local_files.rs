@@ -2,11 +2,36 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
+use tokio::io::AsyncReadExt;
 
 pub(crate) static FILE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn code_hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn oversized_source_error(actual_bytes: u64) -> String {
+    format!(
+        "文件过大：源码操作仅支持不超过 {} 字节，实际 {} 字节",
+        MAX_SOURCE_BYTES, actual_bytes
+    )
+}
+
+async fn read_source_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| format!("读取文件失败：{error}"))?;
+    let mut source = Vec::new();
+    let mut bounded = file.take(MAX_SOURCE_BYTES + 1);
+    bounded
+        .read_to_end(&mut source)
+        .await
+        .map_err(|error| format!("读取文件失败：{error}"))?;
+    if source.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(oversized_source_error(source.len() as u64));
+    }
+    Ok(source)
 }
 
 fn decode_source(bytes: &[u8]) -> (String, String) {
@@ -71,13 +96,16 @@ pub async fn write_text_file(
     let _lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
     let path = PathBuf::from(&file_path);
     let baseline = match tokio::fs::metadata(&path).await {
-        Ok(_) => {
+        Ok(metadata) => {
             let expected = expected_hash.ok_or_else(|| {
                 "expected_hash_required: 已有文件覆盖必须提供当前 code_hash".to_string()
             })?;
-            let current = tokio::fs::read(&path)
+            if metadata.len() > MAX_SOURCE_BYTES {
+                return Err(oversized_source_error(metadata.len()));
+            }
+            let current = read_source_bytes(&path)
                 .await
-                .map_err(|e| format!("read_current_failed:{}", e))?;
+                .map_err(|error| format!("read_current_failed:{error}"))?;
             if code_hash(&current) != expected {
                 return Err(
                     "conflict: 源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into(),
@@ -164,7 +192,45 @@ pub(crate) fn atomic_write_bytes_checked(
     expected_hash: Option<&str>,
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    atomic_write_bytes_checked_inner(path, bytes, expected_hash, None, "", before_commit)
+}
+
+pub(crate) fn atomic_write_bytes_checked_with_limit(
+    path: &Path,
+    bytes: &[u8],
+    expected_hash: Option<&str>,
+    max_bytes: u64,
+    limit_error_prefix: &str,
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    atomic_write_bytes_checked_inner(
+        path,
+        bytes,
+        expected_hash,
+        Some(max_bytes),
+        limit_error_prefix,
+        before_commit,
+    )
+}
+
+fn atomic_write_bytes_checked_inner(
+    path: &Path,
+    bytes: &[u8],
+    expected_hash: Option<&str>,
+    max_bytes: Option<u64>,
+    limit_error_prefix: &str,
+    before_commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     use std::io::Write;
+    if let Some(limit) = max_bytes {
+        if bytes.len() as u64 > limit {
+            return Err(size_limit_error(
+                limit_error_prefix,
+                limit,
+                bytes.len() as u64,
+            ));
+        }
+    }
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -198,10 +264,21 @@ pub(crate) fn atomic_write_bytes_checked(
     drop(file);
     before_commit()?;
     let metadata = write_target_metadata(path)?;
+    if let (Some(limit), Some(metadata)) = (max_bytes, metadata.as_ref()) {
+        if metadata.len() > limit {
+            return Err(size_limit_error(limit_error_prefix, limit, metadata.len()));
+        }
+    }
     match (expected_hash, metadata) {
         (Some(expected), Some(metadata)) => {
-            let current =
-                std::fs::read(path).map_err(|error| format!("read_current_failed:{error}"))?;
+            let current = match max_bytes {
+                Some(limit) => {
+                    read_file_bounded(path, limit, limit_error_prefix, "read_current_failed")?
+                }
+                None => {
+                    std::fs::read(path).map_err(|error| format!("read_current_failed:{error}"))?
+                }
+            };
             if code_hash(&current) != expected {
                 return Err(
                     "conflict: 源码已变化，请重新 read_file 后再写入（code_hash 不匹配）".into(),
@@ -219,11 +296,39 @@ pub(crate) fn atomic_write_bytes_checked(
         }
         _ => return Err("conflict: 写入目标已变化，请重新 read_file 后再写入".into()),
     }
-    let readback = std::fs::read(path).map_err(|error| format!("write_readback_failed:{error}"))?;
+    let readback = match max_bytes {
+        Some(limit) => read_file_bounded(path, limit, limit_error_prefix, "write_readback_failed")?,
+        None => std::fs::read(path).map_err(|error| format!("write_readback_failed:{error}"))?,
+    };
     if code_hash(&readback) != code_hash(bytes) {
         return Err("write_readback_mismatch: 写入后文件已变化".into());
     }
     Ok(())
+}
+
+fn size_limit_error(prefix: &str, limit: u64, actual: u64) -> String {
+    format!("{prefix}：文件超过 {limit} 字节上限，实际 {actual} 字节")
+}
+
+fn read_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    limit_error_prefix: &str,
+    operation: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(max_bytes + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("{operation}:{error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(size_limit_error(
+            limit_error_prefix,
+            max_bytes,
+            bytes.len() as u64,
+        ));
+    }
+    Ok(bytes)
 }
 
 async fn write_text_file_inner(
@@ -234,6 +339,9 @@ async fn write_text_file_inner(
     write_lock: std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
 ) -> Result<WriteTextResult, String> {
     let path = PathBuf::from(&file_path);
+    if content.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(oversized_source_error(content.len() as u64));
+    }
     // Preserve the exact original baseline validated by the command, including for a paged read.
     let expected_hash = baseline.as_deref().map(code_hash);
     let before = match baseline {
@@ -243,6 +351,9 @@ async fn write_text_file_inner(
     };
 
     let content = normalize_line_endings_for_path(&path, content);
+    if content.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(oversized_source_error(content.len() as u64));
+    }
     let bytes = match encoding
         .as_deref()
         .unwrap_or("utf8")
@@ -259,6 +370,9 @@ async fn write_text_file_inner(
         }
         _ => content.into_bytes(),
     };
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(oversized_source_error(bytes.len() as u64));
+    }
 
     let byte_count = bytes.len();
     let source_change = if byte_count <= 1_048_576 {
@@ -275,7 +389,14 @@ async fn write_text_file_inner(
     // caller future cannot strand a partial target or a temporary file between async writes.
     tokio::task::spawn_blocking(move || {
         let _lock = write_lock;
-        atomic_write_bytes_checked(&target, &bytes, expected_hash.as_deref(), || Ok(()))
+        atomic_write_bytes_checked_with_limit(
+            &target,
+            &bytes,
+            expected_hash.as_deref(),
+            MAX_SOURCE_BYTES,
+            "文件过大",
+            || Ok(()),
+        )
     })
     .await
     .map_err(|error| format!("write_task_failed:{error}"))??;
@@ -294,8 +415,6 @@ async fn write_text_file_inner(
 /// Refuse unbounded agent reads before allocating the raw/decode/page buffers.
 /// Keep this cap explicit: the reader still returns the complete hash and page metadata
 /// for files within the limit, while oversized files receive a stable error prefix.
-const MAX_AGENT_READ_BYTES: u64 = 8 * 1024 * 1024;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFileResult {
     pub path: String,
@@ -323,58 +442,44 @@ pub async fn read_text_file_for_agent(
     start_char: Option<usize>,
     start_line: Option<usize>,
     max_lines: Option<usize>,
+    request_id: Option<String>,
 ) -> Result<ReadFileResult, String> {
-    let path = PathBuf::from(&file_path);
-    if !path.exists() {
-        return Err(format!("not_found: 文件不存在：{}", file_path));
-    }
+    crate::task_cancel::cancellable(request_id, async move {
+        let path = PathBuf::from(&file_path);
+        if !path.exists() {
+            return Err(format!("not_found: 文件不存在：{}", file_path));
+        }
 
-    let metadata = tokio::fs::metadata(&path)
-        .await
-        .map_err(|err| format!("读取文件失败：{}", err))?;
-    if metadata.len() > MAX_AGENT_READ_BYTES {
-        return Err(format!(
-            "文件过大：read_text_file_for_agent 仅支持不超过 {} 字节，实际 {} 字节：{}",
-            MAX_AGENT_READ_BYTES,
-            metadata.len(),
-            file_path
-        ));
-    }
+        let metadata = tokio::fs::metadata(&path)
+            .await
+            .map_err(|err| format!("读取文件失败：{}", err))?;
+        if metadata.len() > MAX_SOURCE_BYTES {
+            return Err(oversized_source_error(metadata.len()));
+        }
 
-    let raw = tokio::fs::read(&path)
-        .await
-        .map_err(|err| format!("读取文件失败：{}", err))?;
-    // Metadata can become stale while the file is being read; retain the same
-    // safety contract if a concurrent writer grows it after the preflight check.
-    if raw.len() as u64 > MAX_AGENT_READ_BYTES {
-        return Err(format!(
-            "文件过大：read_text_file_for_agent 仅支持不超过 {} 字节，实际 {} 字节：{}",
-            MAX_AGENT_READ_BYTES,
-            raw.len(),
-            file_path
-        ));
-    }
+        let raw = read_source_bytes(&path).await?;
+        let byte_count = raw.len();
+        let hash = code_hash(&raw);
+        let (content, detected_encoding) = decode_source(&raw);
+        let page = source_page(&content, max_chars, start_char, start_line, max_lines)?;
 
-    let byte_count = raw.len();
-    let hash = code_hash(&raw);
-    let (content, detected_encoding) = decode_source(&raw);
-    let page = source_page(&content, max_chars, start_char, start_line, max_lines)?;
-
-    Ok(ReadFileResult {
-        path: path.to_string_lossy().to_string(),
-        content: page.content,
-        encoding: detected_encoding,
-        bytes: byte_count,
-        truncated: page.next_start_char.is_some(),
-        code_hash: hash,
-        start_char: page.start_char,
-        returned_chars: page.returned_chars,
-        total_chars: page.total_chars,
-        start_line: page.start_line,
-        total_lines: page.total_lines,
-        next_start_char: page.next_start_char,
-        is_partial: page.start_char > 0 || page.next_start_char.is_some(),
+        Ok(ReadFileResult {
+            path: path.to_string_lossy().to_string(),
+            content: page.content,
+            encoding: detected_encoding,
+            bytes: byte_count,
+            truncated: page.next_start_char.is_some(),
+            code_hash: hash,
+            start_char: page.start_char,
+            returned_chars: page.returned_chars,
+            total_chars: page.total_chars,
+            start_line: page.start_line,
+            total_lines: page.total_lines,
+            next_start_char: page.next_start_char,
+            is_partial: page.start_char > 0 || page.next_start_char.is_some(),
+        })
     })
+    .await
 }
 
 struct SourcePage {
@@ -498,10 +603,15 @@ pub async fn apply_text_patch_for_agent(
         )
         .await?;
     }
+    if search.len() as u64 > MAX_SOURCE_BYTES || replace.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(oversized_source_error(
+            search.len().max(replace.len()) as u64
+        ));
+    }
     let _lock = std::sync::Arc::new(FILE_WRITE_LOCK.lock().await);
-    let raw = tokio::fs::read(&file_path)
+    let raw = read_source_bytes(Path::new(&file_path))
         .await
-        .map_err(|e| format!("读取源码失败：{e}"))?;
+        .map_err(|error| format!("读取源码失败：{error}"))?;
     if code_hash(&raw) != expected_hash {
         return Err("源码已变化，请重新 read_file 后再修改（code_hash 不匹配）".into());
     }
@@ -516,9 +626,9 @@ pub async fn apply_text_patch_for_agent(
         _lock.clone(),
     )
     .await?;
-    let updated = tokio::fs::read(&written.path)
+    let updated = read_source_bytes(Path::new(&written.path))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| format!("write_readback_failed:{error}"))?;
     Ok(TextPatchResult {
         path: written.path,
         changed,
@@ -557,6 +667,33 @@ mod source_tests {
         .unwrap_err();
         assert!(error.starts_with("conflict:"));
         assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn limited_atomic_write_rejects_external_growth_before_reading_current_bytes() {
+        let root = atomic_fixture();
+        let path = root.join("source.txt");
+        std::fs::write(&path, b"small").unwrap();
+        let expected = code_hash(b"small");
+        let error = atomic_write_bytes_checked_with_limit(
+            &path,
+            b"next",
+            Some(&expected),
+            5,
+            "source_size_limit",
+            || {
+                std::fs::write(&path, b"external content above limit").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.starts_with("source_size_limit"));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"external content above limit"
+        );
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -620,7 +757,7 @@ mod source_tests {
             let change = created.source_change.unwrap();
             assert_eq!(change.before, None);
             assert_eq!(change.after, "首行\r\n目标 ＝ 1\r\n");
-            let read = read_text_file_for_agent(name.clone(), Some(2), None, None, None)
+            let read = read_text_file_for_agent(name.clone(), Some(2), None, None, None, None)
                 .await
                 .unwrap();
             assert!(read.is_partial);
@@ -668,19 +805,106 @@ mod source_tests {
                 "eaicoding-agent-read-limit-{:016x}.txt",
                 rand::random::<u64>()
             ));
-            std::fs::write(&path, vec![b'x'; MAX_AGENT_READ_BYTES as usize + 1]).unwrap();
+            let oversized = vec![b'x'; MAX_SOURCE_BYTES as usize + 1];
+            std::fs::write(&path, &oversized).unwrap();
             let error = read_text_file_for_agent(
                 path.to_string_lossy().to_string(),
                 Some(1),
                 None,
                 None,
                 None,
+                None,
+            )
+            .await
+            .err()
+            .expect("oversized patch should be rejected");
+            assert!(error.starts_with("文件过大："));
+            assert!(error.contains(&MAX_SOURCE_BYTES.to_string()));
+
+            let write_error = write_text_file(
+                path.to_string_lossy().to_string(),
+                "replacement".into(),
+                None,
+                Some("unused hash".into()),
+                None,
+            )
+            .await
+            .err()
+            .expect("oversized existing file should be rejected");
+            assert!(write_error.starts_with("文件过大："));
+
+            let patch_error = apply_text_patch_for_agent(
+                path.to_string_lossy().to_string(),
+                "x".into(),
+                "y".into(),
+                "unused hash".into(),
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("oversized patch target should be rejected");
+            assert!(patch_error.contains("文件过大："));
+            assert_eq!(std::fs::read(&path).unwrap(), oversized);
+            std::fs::remove_file(path).unwrap();
+
+            let new_path = std::env::temp_dir().join(format!(
+                "eaicoding-oversized-write-{:016x}.txt",
+                rand::random::<u64>()
+            ));
+            let oversized_content = String::from_utf8(oversized.clone()).unwrap();
+            let create_error = write_text_file(
+                new_path.to_string_lossy().to_string(),
+                oversized_content.clone(),
+                None,
+                None,
+                None,
             )
             .await
             .unwrap_err();
-            assert!(error.starts_with("文件过大："));
-            assert!(error.contains(&MAX_AGENT_READ_BYTES.to_string()));
-            std::fs::remove_file(path).unwrap();
+            assert!(create_error.starts_with("文件过大："));
+            assert!(!new_path.exists());
+
+            let patch_path = std::env::temp_dir().join(format!(
+                "eaicoding-oversized-patch-{:016x}.txt",
+                rand::random::<u64>()
+            ));
+            std::fs::write(&patch_path, b"x").unwrap();
+            let patch_error = apply_text_patch_for_agent(
+                patch_path.to_string_lossy().to_string(),
+                "x".into(),
+                oversized_content,
+                code_hash(b"x"),
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("oversized replacement should be rejected");
+            assert!(patch_error.starts_with("文件过大："));
+            assert_eq!(std::fs::read(&patch_path).unwrap(), b"x");
+            std::fs::remove_file(patch_path).unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelled_read_does_not_open_or_page_its_target() {
+        tauri::async_runtime::block_on(async {
+            let request_id = format!("cancelled-read-{}", rand::random::<u64>());
+            crate::task_cancel::cancel_agent_task(request_id.clone()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("missing-read-{}.txt", rand::random::<u64>()));
+            let error = read_text_file_for_agent(
+                path.to_string_lossy().to_string(),
+                Some(1),
+                None,
+                None,
+                None,
+                Some(request_id),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, "操作已取消");
         });
     }
     #[test]
@@ -701,7 +925,7 @@ mod source_tests {
                 .join(format!("eaicoding-cas-{:016x}.txt", rand::random::<u64>()));
             let name = path.to_string_lossy().to_string();
             fs_write(&path, "原始\n目标 ＝ 1");
-            let page = read_text_file_for_agent(name.clone(), Some(4), None, None, None)
+            let page = read_text_file_for_agent(name.clone(), Some(4), None, None, None, None)
                 .await
                 .unwrap();
             fs_write(&path, "外部编辑\n目标 ＝ 1");
@@ -779,7 +1003,25 @@ mod source_tests {
                 "readOnly":false,"unconfined":false,"paths":[{"path":approved,"write":true}]
             }))
             .unwrap();
-            let permission = serde_json::json!({"scopeId":scope,"callId":"write"});
+            let invocation = serde_json::json!({
+                "filePath":approved,
+                "content":"approved",
+                "encoding":null,
+                "expectedHash":null
+            });
+            let permit = crate::session_permissions::issue_native_command(&serde_json::json!({
+                "operation":"scope.command.open",
+                "scopeId":scope,
+                "callId":"write",
+                "command":"write_text_file",
+                "payload":invocation
+            }))
+            .unwrap();
+            let permission = serde_json::json!({
+                "scopeId":scope,
+                "callId":"write",
+                "commandId":permit["commandId"]
+            });
             // The rebuilt camelCase payload matches the approved call, so the write runs.
             write_text_file(
                 approved.to_string_lossy().to_string(),
@@ -791,8 +1033,7 @@ mod source_tests {
             .await
             .unwrap();
             assert_eq!(std::fs::read_to_string(&approved).unwrap(), "approved");
-            // The same token cannot write another path: the command awaits the full
-            // check before the write lock and before any file access.
+            // The consumed command permit cannot be replayed against another path.
             let denied = write_text_file(
                 target.to_string_lossy().to_string(),
                 "approved".into(),
@@ -802,8 +1043,7 @@ mod source_tests {
             )
             .await
             .unwrap_err();
-            // The bound path/content are rechecked inside the command, not at dispatch.
-            assert_eq!(denied, "写入参数与调用许可不匹配");
+            assert_eq!(denied, "原生命令许可已失效或已使用");
             assert!(!target.exists());
             let _ = crate::session_permissions::prepare_runtime(
                 &serde_json::json!({"operation":"scope.close","scopeId":scope}),

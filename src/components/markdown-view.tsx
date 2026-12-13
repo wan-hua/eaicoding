@@ -87,7 +87,11 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
+export const MarkdownView = memo(function MarkdownView({ content, streaming = false }: { content: string; streaming?: boolean }) {
+  // Parsing the complete growing answer on every animation frame turns long
+  // streams into renderer long tasks. Show the live text cheaply, then render
+  // Markdown once the message settles.
+  if (streaming) return <div className="whitespace-pre-wrap break-words">{content}</div>;
   return (
     <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
       {content}

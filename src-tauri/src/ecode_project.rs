@@ -33,6 +33,20 @@ fn truncate(coverage: &mut ECodeCoverage, reason: &str) {
         coverage.truncation_reasons.push(reason.to_string());
     }
 }
+fn excluded_directory(name: Option<&str>) -> bool {
+    name.is_some_and(|name| {
+        [
+            ".git",
+            ".tmp",
+            ".cache",
+            ".codegraph",
+            "node_modules",
+            "target",
+        ]
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    })
+}
 fn paths(
     root: &Path,
     directory: &Path,
@@ -93,10 +107,7 @@ fn paths(
             continue;
         }
         if kind.is_dir() {
-            if matches!(
-                entry.file_name().to_str(),
-                Some(".git" | ".tmp" | ".cache" | ".codegraph" | "node_modules" | "target")
-            ) {
+            if excluded_directory(entry.file_name().to_str()) {
                 continue;
             }
             paths(root, &path, result, coverage, depth + 1);
@@ -173,6 +184,22 @@ fn file_kind(root: &Path, path: &Path) -> &'static str {
         "resource"
     }
 }
+
+/// Match the source-path classification used by the project map before an
+/// internal Agent source read is allowed.
+pub(crate) fn is_readable_source_path(root: &Path, path: &Path, include_modules: bool) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let components: Vec<_> = relative.components().collect();
+    !components
+        .iter()
+        .take(components.len().saturating_sub(1))
+        .any(|component| excluded_directory(component.as_os_str().to_str()))
+        && file_kind(root, path) == "source"
+        && (include_modules || !module_path(root, path))
+}
+
 fn source_kind(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let special = name
@@ -695,6 +722,27 @@ mod tests {
         .unwrap();
         fs::write(root.join("project/.source_identity.json"), "{invalid-cache").unwrap();
         root
+    }
+
+    #[test]
+    fn source_discovery_skips_case_variants_of_excluded_directories() {
+        let root = fixture();
+        let git_source = root.join(".GIT/src/hidden.e.txt");
+        let target_source = root.join("Target/src/hidden.e.txt");
+        fs::create_dir_all(git_source.parent().unwrap()).unwrap();
+        fs::create_dir_all(target_source.parent().unwrap()).unwrap();
+        fs::write(&git_source, ".子程序 HiddenGit").unwrap();
+        fs::write(&target_source, ".子程序 HiddenTarget").unwrap();
+
+        let result = summarize(&root, false, Some(0)).unwrap();
+        assert_eq!(result.source_file_count, 0);
+        assert!(!result
+            .project_files
+            .iter()
+            .any(|file| file.path == git_source.to_string_lossy()
+                || file.path == target_source.to_string_lossy()));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

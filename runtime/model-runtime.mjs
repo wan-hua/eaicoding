@@ -1,7 +1,7 @@
 // pi-ai 1.1.0 is also Harness's provider/auth implementation. This module runs
 // in the bundled Node host, never in the webview. The parent owns durable keys.
 import { createModels } from '@earendil-works/pi-ai';
-import { builtinProviders } from '@earendil-works/pi-ai/providers/all';
+import { builtinProviders, radiusProvider } from '@earendil-works/pi-ai/providers/all';
 import { registerBunOAuthFlows } from '@earendil-works/pi-ai/bun-oauth';
 import { bedrockProviderModule } from '@earendil-works/pi-ai/bedrock-provider';
 import { setBedrockProviderModule } from '@earendil-works/pi-ai/api/bedrock-converse-stream.lazy';
@@ -11,6 +11,10 @@ import { resolve } from 'node:path';
 import { outputBudget } from './token-budget.mjs';
 import { toLlmError } from './llm-errors.mjs';
 import { assertPiImageInput } from './image-input.mjs';
+
+// Model credentials must never follow a redirect to a different endpoint.
+const nativeFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (input, init = {}) => nativeFetch(input, { ...init, redirect: 'error' });
 
 // Explicit static hooks are provided by the SDK for bundled desktop hosts.
 // Variable-specifier Node imports cannot resolve once folded into one file.
@@ -38,8 +42,11 @@ export async function operate(input, bridge, dependencies = {}) {
     }
     return result;
   }
-  const provider = (dependencies.providers ?? providers).find(p => p.id === input.provider);
-  if (!provider) throw new Error('模型提供商不受支持，请重新添加。');
+  const configuredProvider = (dependencies.providers ?? providers).find(p => p.id === input.provider);
+  if (!configuredProvider) throw new Error('模型提供商不受支持，请重新添加。');
+  const provider = configuredProvider.id === 'radius' && input.baseUrl?.trim()
+    ? radiusProvider({ gateway: input.baseUrl })
+    : configuredProvider;
   let credential = input.credential ?? undefined;
   const models = createModels({
     credentials: {
@@ -117,7 +124,7 @@ export async function operate(input, bridge, dependencies = {}) {
   if (['openai-completions', 'openai-responses', 'azure-openai-responses', 'anthropic-messages', 'openai-codex-responses', 'pi-messages', 'mistral-conversations'].includes(model.api)) {
     options.fetch = async (input, init) => {
       lastResponse = undefined;
-      const response = await globalThis.fetch(input, init);
+      const response = await globalThis.fetch(input, { ...init, redirect: 'error' });
       lastResponse = { status: response.status, headers: Object.fromEntries(response.headers) };
       return response;
     };

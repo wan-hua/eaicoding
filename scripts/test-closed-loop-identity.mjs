@@ -147,6 +147,29 @@ try {
     return { workflowId: id, commands: commands(), manifestFileCount: snapshots.get(key(result.snapshot_path)).file_count };
   });
 
+  await test('start forwards the active signal to nested ECode analysis and context reads', async () => {
+    reset({ seed: false });
+    const signal = new AbortController().signal;
+    let analysisSignal, contextSignal;
+    const scopedDeps = {
+      analyzeProject: async (_ecodeDir, _includeModules, _maxFiles, activeSignal) => {
+        analysisSignal = activeSignal;
+        return { recommended_next_reads: [] };
+      },
+      buildContextPack: async (_ecodeDir, _focus, _includeModules, _maxFiles, _maxSnippets, activeSignal) => {
+        contextSignal = activeSignal;
+        return { recommended_full_reads: [] };
+      },
+    };
+    const result = await api.startProjectClosedLoopWorkflow({
+      ecodeDir: A, goal: 'signal propagation', runBaseline: false, signal,
+    }, scopedDeps);
+    assert.equal(result.ready_for_edit, true, result.next_instruction);
+    assert.equal(analysisSignal, signal);
+    assert.equal(contextSignal, signal);
+    return { analysisSignalForwarded: analysisSignal === signal, contextSignalForwarded: contextSignal === signal };
+  });
+
   await test('returned start state supports finish then explicit restore in one lifecycle', async () => {
     reset({ seed: false });
     const start = await api.startProjectClosedLoopWorkflow({ ecodeDir: A, goal: 'lifecycle', runBaseline: false }, deps);

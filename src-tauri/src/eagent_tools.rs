@@ -466,14 +466,35 @@ pub(crate) fn clear_bundled_eroot(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn detect_eagent_tools(app: AppHandle) -> EAgentTools {
-    if let Ok(cache) = DETECTED_TOOLS.lock() {
-        if let Some(tools) = cache.as_ref().filter(|tools| cached_tools_present(tools)) {
-            return tools.clone();
-        }
+pub async fn detect_eagent_tools(app: AppHandle) -> Result<EAgentTools, String> {
+    detect_eagent_tools_async(app).await
+}
+
+pub(crate) async fn detect_eagent_tools_async(app: AppHandle) -> Result<EAgentTools, String> {
+    if let Some(tools) = cached_eagent_tools() {
+        return Ok(tools);
     }
 
-    let tools = detect_eagent_tools_uncached(&app);
+    tauri::async_runtime::spawn_blocking(move || detect_eagent_tools_sync(&app))
+        .await
+        .map_err(|error| format!("检测易语言工具失败：{error}"))
+}
+
+fn cached_eagent_tools() -> Option<EAgentTools> {
+    if let Ok(cache) = DETECTED_TOOLS.lock() {
+        if let Some(tools) = cache.as_ref().filter(|tools| cached_tools_present(tools)) {
+            return Some(tools.clone());
+        }
+    }
+    None
+}
+
+fn detect_eagent_tools_sync(app: &AppHandle) -> EAgentTools {
+    if let Some(tools) = cached_eagent_tools() {
+        return tools;
+    }
+
+    let tools = detect_eagent_tools_uncached(app);
 
     let complete = cached_tools_present(&tools);
     if complete {
@@ -563,7 +584,9 @@ mod resource_tests {
         fs::write(&fne, b"incomplete").unwrap();
         prepare_exui_runtime(&zip, &root).unwrap();
         assert!(exui_runtime_valid(&root));
-        let adapter = root.join("static_lib").join(format!("{EXUI_LIBRARY_KEY}_static.lib"));
+        let adapter = root
+            .join("static_lib")
+            .join(format!("{EXUI_LIBRARY_KEY}_static.lib"));
         fs::write(adapter, b"damaged-runtime-adapter").unwrap();
         prepare_exui_runtime(&zip, &root).unwrap();
         assert!(exui_runtime_valid(&root));

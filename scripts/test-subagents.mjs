@@ -14,7 +14,7 @@ const globalNames = ['window', 'localStorage', 'fetch', 'subagentFixture'];
 const globals = new Map(globalNames.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
 const online = Object.getOwnPropertyDescriptor(globalThis.navigator, 'onLine');
 const environment = Object.fromEntries(['TMP', 'TEMP', 'TMPDIR'].map(name => [name, process.env[name]]));
-const fixture = { storage: new Map(), checkpoints: [] };
+const fixture = { storage: new Map(), checkpoints: [], history: [] };
 globalThis.window = globalThis;
 globalThis.subagentFixture = fixture;
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -60,7 +60,7 @@ function controlledTree() {
   });
   return { tree, starts };
 }
-function installRuntime(onModel, backend = () => { throw new Error('Unexpected native operation'); }) {
+function installRuntime(onModel, backend = () => { throw new Error('Unexpected native operation'); }, settings = {}) {
   const rounds = new Map(), requests = [], native = [], errors = [], gates = new Set(), handles = [];
   const events = [], waiters = [];
   const record = event => { events.push(event); for (let i = waiters.length - 1; i >= 0; i--) if (waiters[i].predicate(event)) waiters.splice(i, 1)[0].resolve(event); };
@@ -69,13 +69,20 @@ function installRuntime(onModel, backend = () => { throw new Error('Unexpected n
     try {
       if (command === 'probe_easy_language_env') return env;
       if (command === 'sync_easy_language_env') return { state: 'skipped', warnings: [], finished_at_ms: 0 };
-      if (command === 'agent_runtime_settings') return { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: [], mcpServers: [], idleTimeoutSeconds: 600 };
+      if (command === 'agent_runtime_settings') return { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: [], mcpServers: [], idleTimeoutSeconds: settings.idleTimeoutSeconds ?? 600 };
+      if (command.startsWith('session_history_')) {
+        fixture.history.push({ command, request: args.request });
+        if (command === 'session_history_checkpoint') return { checkpointId: 'fixture-' + args.request.sessionId };
+        return undefined;
+      }
       if (command === 'collect_workspace_instructions') return { files: [], oversized: [], notes: [] };
       if (command === 'cancel_agent_task') { native.push({ command, args }); record({ type: 'cancel', requestId: args.requestId }); return true; }
       if (command === 'agent_runtime_request') {
         native.push({ command, args });
         if (args.input.operation === 'skills.list') return { skills: [], errors: [] };
-        if (['scope.open', 'scope.close', 'scope.check'].includes(args.input.operation)) return { success: true };
+        if (args.input.operation === 'scope.call.open') return { approvalRequired: false };
+        if (args.input.operation === 'scope.command.open') return { commandId: 'fixture-command-' + args.requestId };
+        if (['scope.open', 'scope.close', 'scope.check', 'scope.update', 'scope.call.approve', 'scope.call.close'].includes(args.input.operation)) return { success: true };
         throw new Error('Unexpected extension operation ' + args.input.operation);
       }
       if (command === 'llm_proxy_stream') {
@@ -107,6 +114,7 @@ try {
       "export { startAgentRun } from './agent/runner';",
       "export * from './agent/subagents';",
       "export { readExecutionSnapshot } from './agent/execution-store';",
+      "export { captureSessionCheckpoint } from './session-history';",
       "export { useChatStore } from '../stores/chat';",
       "export { splitChatStorage, flushChatStorage } from '../stores/chat-storage';",
       "export { settledHistorySession } from './session-history';",
@@ -194,6 +202,20 @@ try {
     } finally { await tree.dispose(); }
   });
 
+  test('subtask snapshots retain completed steps and uncertain write paths from the existing runner trace', async () => {
+    const { tree, starts } = controlledTree();
+    const write = call('save_text_file', { path: 'D:/fixture/subagents/pending.epl', content: 'next', expected_hash: 'old-hash' }, 'uncertain-write');
+    const unfinished = { ...traceOf('', 'max_steps', 1), steps: [{ index: 1, assistantText: '', toolCalls: [write], toolResults: [], finishReason: 'tool_call', startedAt: 1, endedAt: 2 }] };
+    const completed = { ...traceOf('done', 'answer', 1), steps: [{ index: 1, assistantText: '', toolCalls: [write], toolResults: [{ toolCallId: write.id, toolName: write.name, ok: true, content: {}, durationMs: 1, sourceChange: { path: 'D:/fixture/subagents/pending.epl', before: 'old', after: 'next' } }], finishReason: 'tool_call', startedAt: 1, endedAt: 2 }] };
+    try {
+      tree.spawn('lead', 'Update the fixture file', 'Write one file', 'writer');
+      starts[0].input.onTrace(unfinished);
+      let snapshot = tree.snapshots()[0]; assert.deepEqual(snapshot.pendingCalls, [{ callId: 'uncertain-write', toolName: 'save_text_file', paths: ['D:/fixture/subagents/pending.epl'] }]); assert.deepEqual(snapshot.completedSteps, []);
+      starts[0].input.onTrace(completed); snapshot = tree.snapshots()[0]; assert.deepEqual(snapshot.pendingCalls, []); assert.deepEqual(snapshot.changedFiles, ['D:/fixture/subagents/pending.epl']); assert.equal(snapshot.completedSteps[0].toolNames[0], 'save_text_file');
+      starts[0].done.resolve(completed); await tree.join('lead', new AbortController().signal); assert.equal(tree.snapshots()[0].status, 'completed');
+    } finally { await tree.dispose(); }
+  });
+
   test('queued messages survive finish and completed agents resume with isolated conversation', async () => {
     const { tree, starts } = controlledTree(); const signal = new AbortController().signal;
     const history = [message('original', 'user', 'stable prefix')];
@@ -233,9 +255,10 @@ try {
       assert.deepEqual(api.SUBAGENT_TOOL_DEFINITIONS.map(tool => tool.name), ['subagent', 'subagent_fork', 'list_agents', 'send_message', 'wait_agent', 'cancel_agent']);
       await execute('subagent', { prompt: 'independent', description: 'task', name: 'solo' }); await execute('subagent_fork', { prompt: 'fork', description: 'task', name: 'forked' });
       assert.equal(forks, 1); assert.deepEqual(starts[0].input.history, []); assert.equal(starts[1].input.history[0].content, 'fork prefix');
-      assert.equal((await execute('list_agents', {})).running, 2); assert.equal((await execute('send_message', { agent: 'solo', message: 'follow-up' })).delivered, true);
+      const listed = await execute('list_agents', {}); assert.equal(listed.running, 2); assert.equal('prompt' in listed.agents[1], false); assert.equal('completedSteps' in listed.agents[1], false);
+      assert.equal((await execute('send_message', { agent: 'solo', message: 'follow-up' })).delivered, true);
       assert.equal((await execute('wait_agent', { agents: ['forked'], timeout_ms: 0 })).timedOut, true); await execute('cancel_agent', { agent: 'forked' });
-      assert.equal((await execute('wait_agent', { agents: ['forked'], timeout_ms: 1000 })).agents[0].status, 'aborted');
+      const waited = await execute('wait_agent', { agents: ['forked'], timeout_ms: 1000 }); assert.equal(waited.agents[0].status, 'aborted'); assert.equal('prompt' in waited.agents[0], false);
       await assert.rejects(execute('subagent', { prompt: 'missing description' })); await assert.rejects(execute('wait_agent', { timeout_ms: -1 })); await assert.rejects(execute('list_agents', { injected: true }));
       const aborted = new AbortController(); aborted.abort(); await assert.rejects(api.executeSubagentTool(tree, 'lead', 'subagent', { prompt: 'task', description: 'task' }, fork, aborted.signal), error => error.name === 'AbortError');
       assert.equal(starts.length, 2, 'invalid calls must not start work');
@@ -280,6 +303,55 @@ try {
     });
     try { const trace = await deadline(runtime.start({ history }).promise, 'history and continuation'); runtime.healthy(); assert.equal(trace.outcome, 'answer', trace.finalAnswer); assert.equal(runtime.rounds.get('solo'), 2); assert.equal(runtime.rounds.get('forked'), 1); assert.equal(trace.subagents.find(agent => agent.name === 'solo').result, 'SOLO_CONTINUED_ANSWER'); assert.equal(history[0].content, 'PARENT_PRIVATE_PREFIX'); }
     finally { await runtime.close(); }
+  });
+
+  test('parallel children using one file hash cannot overwrite the first accepted write', async () => {
+    const id = 'subagent-shared-file'; seedSession(id); fixture.history.length = 0;
+    const bothRead = deferred(); let readCount = 0; let fileContent = 'initial source'; let fileHash = 'hash-initial'; let successfulWrites = 0; const writeAttempts = [];
+    const runtime = installRuntime(async ({ actor, round, body }) => {
+      if (actor === 'writer-a' || actor === 'writer-b') {
+        if (round === 1) return toolsReply(call('read_file', { file_path: 'D:/fixture/subagents/shared.epl' }, 'read-' + actor));
+        if (round === 2) {
+          const observation = toolResults(body).at(-1).content;
+          assert.equal(observation.code_hash, 'hash-initial', JSON.stringify(toolResults(body))); assert.equal(observation.content, 'initial source');
+          if (++readCount === 2) bothRead.resolve();
+          await bothRead.promise;
+          return toolsReply(call('save_text_file', { path: 'D:/fixture/subagents/shared.epl', content: actor + ' source', expected_hash: observation.code_hash }, 'write-' + actor));
+        }
+        if (round === 3 && /conflict:/.test(bodyText(body))) {
+          return toolsReply(call('read_file', { file_path: 'D:/fixture/subagents/shared.epl' }, 'verify-' + actor));
+        }
+        if (round === 3) return reply('Write accepted');
+        assert.equal(round, 4); const verified = toolResults(body).at(-1).content;
+        assert.equal(verified.content, fileContent); assert.equal(verified.code_hash, fileHash); return reply('Conflict checked against current bytes');
+      }
+      if (round === 1) return toolsReply(delegate('writer-a'), delegate('writer-b'));
+      if (round === 2) return toolsReply(call('wait_agent', { timeout_ms: 5000 }, 'wait-writers'));
+      assert.equal(round, 3); return reply('Concurrent writes collected');
+    }, async (command, args) => {
+      if (command === 'read_text_file_for_agent') return { path: args.filePath, content: fileContent, encoding: 'utf-8', bytes: fileContent.length, code_hash: fileHash, start_char: 0, returned_chars: fileContent.length, total_chars: fileContent.length, truncated: false };
+      if (command === 'write_text_file') {
+        writeAttempts.push(args);
+        if (args.expectedHash !== fileHash) throw new Error('conflict: 源码已变化，请重新读取');
+        fileContent = args.content; fileHash = 'hash-' + args.content; successfulWrites++;
+        return { path: args.filePath, bytes: fileContent.length, source_change: { path: args.filePath, before: 'initial source', after: fileContent } };
+      }
+      throw new Error('Unexpected native operation ' + command);
+    });
+    try {
+      await api.captureSessionCheckpoint(api.useChatStore.getState().sessions.find(session => session.id === id), 'D:/fixture/subagents', 'baseline');
+      const trace = await deadline(runtime.start({ sessionId: id, workspaceRoot: 'D:/fixture/subagents' }).promise, 'parallel same-file child writes');
+      assert.equal(trace.outcome, 'answer'); assert.equal(successfulWrites, 1, JSON.stringify({ trace, errors: runtime.errors.map(String), writes: writeAttempts })); assert.equal(writeAttempts.length, 2);
+      assert(['writer-a source', 'writer-b source'].includes(fileContent)); assert.equal(fileHash, 'hash-' + fileContent);
+      assert.equal(runtime.errors.length, 1); assert.match(String(runtime.errors[0]), /conflict:/);
+      const loser = writeAttempts.find(args => args.content !== fileContent); assert(loser); assert.equal(loser.expectedHash, 'hash-initial');
+      assert(trace.subagents.every(agent => agent.status === 'completed'));
+      assert(trace.subagents.some(agent => agent.changedFiles?.includes('D:/fixture/subagents/shared.epl')));
+      assert(trace.subagents.every(agent => agent.prompt === 'Inspect delegated work' && agent.completedSteps?.length));
+      assert.deepEqual(fixture.history.filter(item => ['session_history_prepare', 'session_history_complete', 'session_history_cancel_operation'].includes(item.command)).map(item => item.command), [
+        'session_history_prepare', 'session_history_complete', 'session_history_prepare', 'session_history_cancel_operation',
+      ]);
+    } finally { await runtime.close(); }
   });
 
   test('a fork without a session can verify and read the parent archived tool output', async () => {
@@ -365,7 +437,8 @@ try {
     } finally { await runtime.close(); }
   });
 
-  test('parent abort stops real child and grandchild model requests and closes the tree', async () => {
+  test('parent abort stops real child and grandchild model requests and persists their stopped state', async () => {
+    const id = 'subagent-parent-cancel'; seedSession(id);
     let runtime; runtime = installRuntime(({ actor, round }) => {
       if (actor === 'lead' && round === 1) return toolsReply(delegate('branch'));
       if (actor === 'branch' && round === 1) return toolsReply(delegate('leaf'));
@@ -373,11 +446,45 @@ try {
     });
     const gates = Object.fromEntries(['lead', 'branch', 'branch/leaf'].map(name => [name, runtime.gate()]));
     try {
-      const handle = runtime.start(); const active = await Promise.all(['lead', 'branch', 'branch/leaf'].map(actor => runtime.event(event => event.type === 'request' && event.actor === actor && event.round === (actor === 'branch/leaf' ? 1 : 2), actor + ' pending request')));
+      const handle = runtime.start({ sessionId: id }); const active = await Promise.all(['lead', 'branch', 'branch/leaf'].map(actor => runtime.event(event => event.type === 'request' && event.actor === actor && event.round === (actor === 'branch/leaf' ? 1 : 2), actor + ' pending request')));
       handle.abort(); const trace = await deadline(handle.promise, 'abort descendants'); runtime.healthy(); assert.equal(trace.outcome, 'aborted'); assert.equal(trace.subagents.length, 2); assert(trace.subagents.every(agent => agent.status === 'aborted'), JSON.stringify(trace.subagents));
+      const saved = await api.readExecutionSnapshot(id); assert.equal(saved.state, 'interrupted'); assert.deepEqual(saved.trace.subagents.map(agent => agent.status), ['aborted', 'aborted']);
+      const branch = saved.trace.subagents.find(agent => agent.name === 'branch'); assert.equal(branch.prompt, 'Inspect delegated work'); assert(branch.completedSteps.some(step => step.toolNames.includes('subagent')));
       for (const request of active) assert(runtime.native.some(item => item.command === 'cancel_agent_task' && item.args.requestId === request.requestId), 'native task was not cancelled for ' + request.actor);
       assert.equal(runtime.requests.length, 5, 'aborted work must not start another model request');
     } finally { await runtime.close(); }
+  });
+
+  test('a child model idle timeout reaches the parent as a terminal child failure', async () => {
+    let runtime; let childRequest;
+    runtime = installRuntime(async ({ actor, round, body }) => {
+      if (actor === 'sleeper') { childRequest = runtime.gate(); return childRequest.promise; }
+      if (round === 1) return toolsReply(delegate('sleeper'));
+      if (round === 2) return toolsReply(call('wait_agent', { agents: ['sleeper'], timeout_ms: 5000 }, 'wait-sleeper'));
+      assert.equal(round, 3); const result = toolResults(body).at(-1).content; assert.equal(result.timedOut, false); assert.equal(result.agents[0].status, 'error'); assert.match(result.agents[0].result, /idle timed out/); return reply('Child timeout was collected');
+    }, undefined, { idleTimeoutSeconds: 1 });
+    try {
+      const trace = await deadline(runtime.start({ workspaceRoot: 'D:/fixture/subagents' }).promise, 'child idle timeout', 8000); runtime.healthy();
+      assert.equal(trace.outcome, 'answer'); assert.equal(trace.subagents[0].status, 'error'); assert.match(trace.subagents[0].result, /idle timed out/);
+      assert(childRequest, 'the child model request must be held until its idle timeout');
+    } finally { childRequest?.resolve(reply('late child reply')); await runtime.close(); }
+  });
+
+  test('a corrupt execution checkpoint fails before any model request or file operation', async () => {
+    const id = 'subagent-corrupt-recovery';
+    fixture.storage.set('eaicoding-agent-execution:' + id, '{broken checkpoint');
+    const runtime = installRuntime(() => reply('must not run'));
+    try {
+      await assert.rejects(api.readExecutionSnapshot(id), SyntaxError);
+      assert.equal(runtime.requests.length, 0); assert.equal(runtime.native.filter(item => item.command === 'write_text_file').length, 0);
+      assert.equal(fixture.storage.get('eaicoding-agent-execution:' + id), '{broken checkpoint');
+    } finally { await runtime.close(); fixture.storage.delete('eaicoding-agent-execution:' + id); }
+  });
+
+  test('selected child recovery reuses task and completed-step evidence while requiring fresh file checks', () => {
+    const prompt = api.createSubagentRecoveryPrompt({ name: 'writer-a', parent: 'lead', description: 'Write one file', prompt: 'Update the shared source.', status: 'aborted', startedAt: 1, endedAt: 2, toolCallCount: 2, completedSteps: [{ index: 1, finishReason: 'tool_call', toolNames: ['read_file'], failedTools: [] }], changedFiles: ['D:/fixture/shared.epl'], pendingCalls: [{ callId: 'uncertain-write', toolName: 'save_text_file', paths: ['D:/fixture/shared.epl'] }] });
+    assert.match(prompt, /Update the shared source/); assert.match(prompt, /read_file/); assert.match(prompt, /D:\/fixture\/shared\.epl/);
+    assert.match(prompt, /save_text_file/); assert.match(prompt, /中断时未完成的调用/); assert.match(prompt, /先读取上述路径/); assert.match(prompt, /expected_hash/); assert.match(prompt, /不要重放上次工具调用/);
   });
 
   test('cancelling a real child with pending approval does not block the next child approval', async () => {
@@ -399,12 +506,12 @@ try {
   });
 
   test('storage hydration and rollback settle residual running children without replay or snapshot mutation', async () => {
-    const running = { name: 'inflight', parent: 'lead', description: 'interrupted child', status: 'running', startedAt: 1, toolCallCount: 2, currentStatus: 'Executing native tool' };
+    const running = { name: 'inflight', parent: 'lead', description: 'interrupted child', prompt: 'keep original task', status: 'running', startedAt: 1, toolCallCount: 2, currentStatus: 'Executing native tool', completedSteps: [{ index: 1, finishReason: 'tool_call', toolNames: ['read_file'], failedTools: [] }], changedFiles: ['D:/fixture/changed.epl'] };
     const completed = { name: 'finished', parent: 'lead', description: 'finished child', status: 'completed', startedAt: 1, endedAt: 2, toolCallCount: 1, result: 'KEEP_COMPLETED_EVIDENCE' };
     const makeTrace = () => ({ ...traceOf('Prior parent answer'), subagents: [structuredClone(running), structuredClone(completed)] });
     const snapshot = { id: 'subagent-restarted', title: 'Interrupted session', createdAt: 1, updatedAt: 1, permissionMode: 'danger-full-access', historyDraft: { text: 'restored draft', files: [], images: [] }, messages: [message('streaming', 'assistant', 'PARTIAL_OUTPUT', { isStreaming: true, activeToolCallId: 'pending-tool', agentTrace: makeTrace() }), message('settled-parent', 'assistant', 'Prior parent answer', { isStreaming: false, activeToolCallId: 'stale-tool', agentTrace: makeTrace() })] };
     const original = structuredClone(snapshot);
-    const assertSettled = restored => { for (const item of restored.messages) { assert.equal(item.isStreaming, false); assert.equal(item.activeToolCallId, undefined); const agents = item.agentTrace.subagents; assert.equal(agents[0].status, 'aborted'); assert.equal(agents[0].currentStatus, undefined); assert.match(agents[0].result, /未自动重放/); assert.deepEqual(agents[1], completed); } };
+    const assertSettled = restored => { for (const item of restored.messages) { assert.equal(item.isStreaming, false); assert.equal(item.activeToolCallId, undefined); const agents = item.agentTrace.subagents; assert.equal(agents[0].status, 'aborted'); assert.equal(agents[0].currentStatus, undefined); assert.match(agents[0].result, /未自动重放/); assert.equal(agents[0].prompt, running.prompt); assert.deepEqual(agents[0].completedSteps, running.completedSteps); assert.deepEqual(agents[0].changedFiles, running.changedFiles); assert.deepEqual(agents[1], completed); } };
     const rollback = api.settledHistorySession(snapshot); assertSettled(rollback); assert.equal(rollback.historyDraft, undefined); assert.deepEqual(snapshot, original);
     api.useChatStore.setState(state => ({ sessions: [...state.sessions.filter(session => session.id !== snapshot.id), snapshot] })); await api.flushChatStorage();
     const saved = JSON.parse(await api.splitChatStorage.getItem('eaicoding-chat')); const hydrated = saved.state.sessions.find(session => session.id === snapshot.id); assert(hydrated); assertSettled(hydrated); assert.match(hydrated.messages[0].content, /PARTIAL_OUTPUT/); assert.deepEqual(snapshot, original);

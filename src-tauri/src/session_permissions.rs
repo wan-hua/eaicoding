@@ -31,6 +31,12 @@ struct Call {
     tool: String,
     arguments: Value,
     paths: Vec<PathBuf>,
+    ecode_read_roots: Vec<PathBuf>,
+    native_commands: HashMap<String, NativeCommandPermit>,
+}
+struct NativeCommandPermit {
+    command: String,
+    payload: Value,
 }
 struct Scope {
     root: PathBuf,
@@ -180,6 +186,8 @@ pub fn prepare_runtime(input: &Value) -> Result<(), String> {
                     tool: field(input, "toolName")?.into(),
                     arguments: input["arguments"].clone(),
                     paths,
+                    ecode_read_roots: Vec::new(),
+                    native_commands: HashMap::new(),
                 },
             );
         }
@@ -203,6 +211,82 @@ pub fn prepare_runtime(input: &Value) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+/// Issue a one-use permit for one exact native command payload inside a tool call.
+/// The caller attaches the returned commandId to that native invocation.
+pub fn issue_native_command(input: &Value) -> Result<Value, String> {
+    if field(input, "operation")? != "scope.command.open" {
+        return Err("无效原生命令许可请求".into());
+    }
+    let scope_id = field(input, "scopeId")?;
+    let call_id = field(input, "callId")?;
+    let command = field(input, "command")?;
+    let payload = input.get("payload").ok_or("缺少原生命令参数")?;
+    if !READ_COMMANDS.contains(&command) && !WRITE_COMMANDS.contains(&command) {
+        return Err(format!("调用许可未授权原生命令：{command}"));
+    }
+
+    let mut scopes = SCOPES.lock().map_err(|_| "权限表无法锁定")?;
+    let scope = scopes.get_mut(scope_id).ok_or("原生权限作用域已失效")?;
+    let revision = scope.revision;
+    let call = scope.calls.get_mut(call_id).ok_or("原生调用权限已失效")?;
+    if call.revision != revision {
+        return Err("权限已改变，原调用许可失效".into());
+    }
+    let normalized = native_command_payload(payload);
+    if READ_COMMANDS.contains(&command)
+        && (!native_read_command_matches_tool(&call.tool, command)
+            || !direct_read_payload_matches(&scope.root, scope.mode, call, command, &normalized))
+    {
+        return Err("原生命令与读取调用许可不匹配".into());
+    }
+    if WRITE_COMMANDS.contains(&command) && !native_write_command_matches_tool(&call.tool, command)
+    {
+        return Err("原生命令与调用许可不匹配".into());
+    }
+    if WRITE_COMMANDS.contains(&command)
+        && !direct_write_payload_matches(call, command, &normalized)
+    {
+        return Err("原生命令参数与调用许可不匹配".into());
+    }
+    if command == "summarize_ecode_project_for_agent" {
+        if let Some(project_dir) = normalized["ecodeDir"].as_str() {
+            if let Ok(project_dir) = canonical(Path::new(project_dir)) {
+                if project_dir.is_dir() {
+                    if call
+                        .ecode_read_roots
+                        .iter()
+                        .any(|authorized| authorized != &project_dir)
+                    {
+                        return Err("一次工具调用不能切换 ECode 项目目录".into());
+                    }
+                    if call.ecode_read_roots.is_empty() {
+                        call.ecode_read_roots.push(project_dir);
+                    }
+                }
+            }
+        }
+    }
+    let command_id = format!("native-{:032x}", rand::random::<u128>());
+    call.native_commands.insert(
+        command_id.clone(),
+        NativeCommandPermit {
+            command: command.into(),
+            payload: normalized,
+        },
+    );
+    Ok(json!({"commandId":command_id}))
+}
+
+fn native_command_payload(payload: &Value) -> Value {
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        for key in ["agentPermission", "requestId", "request_id", "commandId"] {
+            object.remove(key);
+        }
+    }
+    payload
 }
 
 pub(crate) fn reset_terminals() -> Result<(), String> {
@@ -277,15 +361,479 @@ fn native_write_command_matches_tool(tool: &str, command: &str) -> bool {
             command,
             "generate_efile_from_ecode" | "compile_efile" | "write_text_file"
         ),
+        "closed_loop_build" => matches!(command, "generate_efile_from_code" | "compile_efile"),
         _ => false,
     }
+}
+
+fn native_read_command_matches_tool(tool: &str, command: &str) -> bool {
+    match command {
+        "read_text_file_for_agent" => matches!(
+            tool,
+            "read_file"
+                | "analyze_ecode_project"
+                | "inspect_ecode_context"
+                | "start_project_closed_loop"
+                | "finish_project_closed_loop"
+                | "restore_project_snapshot"
+        ),
+        "list_workspace_directory" => tool == "list_workspace_files",
+        "scan_easy_language_env" => tool == "scan_easy_language_env",
+        "summarize_ecode_project_for_agent" => {
+            matches!(
+                tool,
+                "summarize_ecode_project"
+                    | "analyze_ecode_project"
+                    | "inspect_ecode_context"
+                    | "start_project_closed_loop"
+            )
+        }
+        "read_project_snapshot" => tool == "start_project_closed_loop",
+        "diff_project_snapshot" => tool == "finish_project_closed_loop",
+        "search_jingyi_module_rust" => tool == "search_jingyi_module",
+        _ => false,
+    }
+}
+
+fn optional_unsigned_matches(call: &Call, payload: &Value, native: &str, argument: &str) -> bool {
+    let expected = call
+        .arguments
+        .get(argument)
+        .filter(|value| !value.is_null());
+    let actual = payload.get(native).filter(|value| !value.is_null());
+    match (expected, actual) {
+        (None, None) => true,
+        (Some(expected), Some(actual)) => {
+            expected.as_u64().is_some() && expected == actual && actual.as_u64().is_some()
+        }
+        _ => false,
+    }
+}
+
+fn native_project_read_is_allowed(
+    scope_root: &Path,
+    mode: Mode,
+    call: &Call,
+    project_dir: &str,
+) -> bool {
+    let Ok(project) = canonical(Path::new(project_dir)) else {
+        return false;
+    };
+    if let Some(expected) = call.arguments["ecode_dir"].as_str().map(str::trim) {
+        return canonical(Path::new(expected)).is_ok_and(|expected| expected == project);
+    }
+    mode == Mode::Full || call.approved || inside(&project, scope_root)
+}
+
+fn native_workflow_state_request_matches(call: &Call, payload: &Value) -> bool {
+    let Some(state_path) = call.arguments["workflow_state_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    else {
+        return true;
+    };
+    let state_path = Path::new(state_path);
+    let Some(state_name) = state_path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(workflow_id) = state_name.strip_suffix(".state.json") else {
+        return false;
+    };
+    let Some(state_directory) = state_path.parent() else {
+        return false;
+    };
+    let Some(project_directory) = state_directory.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let request = &payload["request"];
+    let Some(request_project) = request["projectDir"].as_str() else {
+        return false;
+    };
+    let Some(snapshot_path) = request["snapshotPath"].as_str() else {
+        return false;
+    };
+    let snapshot_path = Path::new(snapshot_path);
+    let snapshot_name = format!("{workflow_id}.snapshot.json");
+    canonical(project_directory).is_ok_and(|expected| {
+        canonical(Path::new(request_project)).is_ok_and(|actual| actual == expected)
+    }) && canonical(state_directory).is_ok_and(|expected| {
+        snapshot_path.file_name().and_then(|name| name.to_str()) == Some(snapshot_name.as_str())
+            && snapshot_path
+                .parent()
+                .is_some_and(|parent| canonical(parent).is_ok_and(|parent| parent == expected))
+    }) && request["workflowId"].as_str() == Some(workflow_id)
+}
+
+fn direct_read_payload_matches(
+    scope_root: &Path,
+    mode: Mode,
+    call: &Call,
+    command: &str,
+    payload: &Value,
+) -> bool {
+    match command {
+        "read_text_file_for_agent" => {
+            if matches!(
+                call.tool.as_str(),
+                "analyze_ecode_project" | "inspect_ecode_context"
+            ) {
+                return ecode_internal_source_read_matches(call, payload);
+            }
+            if call.tool == "start_project_closed_loop"
+                && payload.get("startChar").and_then(Value::as_u64).is_some()
+            {
+                return ecode_internal_source_read_matches(call, payload);
+            }
+            if matches!(
+                call.tool.as_str(),
+                "start_project_closed_loop"
+                    | "finish_project_closed_loop"
+                    | "restore_project_snapshot"
+            ) {
+                return closed_loop_internal_read_matches(scope_root, mode, call, payload);
+            }
+            if call.tool != "read_file" {
+                return false;
+            }
+            let Some(expected_path) = call.arguments["file_path"].as_str().map(str::trim) else {
+                return false;
+            };
+            let expected_max_chars = match call.arguments.get("max_chars").filter(|v| !v.is_null())
+            {
+                Some(value) => match value.as_u64() {
+                    Some(value) => value.min(6000),
+                    None => return false,
+                },
+                None => 6000,
+            };
+            payload_has_only_fields(
+                payload,
+                &["filePath", "maxChars", "startChar", "startLine", "maxLines"],
+            ) && !expected_path.is_empty()
+                && payload["filePath"].as_str() == Some(expected_path)
+                && payload["maxChars"].as_u64() == Some(expected_max_chars)
+                && optional_unsigned_matches(call, payload, "startChar", "start_char")
+                && optional_unsigned_matches(call, payload, "startLine", "start_line")
+                && optional_unsigned_matches(call, payload, "maxLines", "max_lines")
+        }
+        "list_workspace_directory" => {
+            let expected_directory = call.arguments["directory"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let actual_directory = payload["directory"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let expected_offset = call.arguments["offset"]
+                .as_i64()
+                .map(|offset| offset.max(0) as u64)
+                .unwrap_or(0);
+            payload_has_only_fields(payload, &["root", "directory", "offset"])
+                && payload["root"].as_str().is_some_and(|root| {
+                    canonical(Path::new(root)).is_ok_and(|root| root == scope_root)
+                })
+                && expected_directory == actual_directory
+                && payload["offset"].as_u64() == Some(expected_offset)
+        }
+        "scan_easy_language_env" => payload_has_only_fields(payload, &[]),
+        "search_jingyi_module_rust" => {
+            let expected_query = call.arguments["query"].as_str().map(str::trim);
+            let expected_limit = match call.arguments.get("limit").filter(|value| !value.is_null())
+            {
+                Some(value) => match value.as_u64() {
+                    Some(value) => value.clamp(1, 20),
+                    None => return false,
+                },
+                None => 8,
+            };
+            payload_has_only_fields(payload, &["query", "limit"])
+                && expected_query.is_some_and(|query| payload["query"].as_str() == Some(query))
+                && payload["limit"].as_u64() == Some(expected_limit)
+        }
+        "summarize_ecode_project_for_agent" => {
+            let expected_directory = call.arguments["ecode_dir"].as_str().map(str::trim);
+            let project_dir = payload["ecodeDir"].as_str();
+            let expected_modules = match call.arguments.get("include_modules") {
+                Some(Value::Bool(value)) => *value,
+                Some(Value::String(value)) => value.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            let expected_max_files = if call.tool == "start_project_closed_loop" {
+                call.arguments
+                    .get("max_files")
+                    .filter(|value| !value.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| json!(500))
+            } else if matches!(
+                call.tool.as_str(),
+                "analyze_ecode_project" | "inspect_ecode_context"
+            ) {
+                json!(0)
+            } else {
+                call.arguments
+                    .get("max_files")
+                    .filter(|value| value.is_number())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            let directory_matches = match (expected_directory, project_dir) {
+                (Some(expected), Some(actual)) if !expected.is_empty() => expected == actual.trim(),
+                (_, Some(actual)) => native_project_read_is_allowed(scope_root, mode, call, actual),
+                _ => false,
+            };
+            let max_files_matches = if call.tool == "start_project_closed_loop" {
+                payload["maxFiles"] == expected_max_files || payload["maxFiles"] == json!(0)
+            } else {
+                payload["maxFiles"] == expected_max_files
+            };
+            payload_has_only_fields(payload, &["ecodeDir", "includeModules", "maxFiles"])
+                && directory_matches
+                && payload["includeModules"].as_bool() == Some(expected_modules)
+                && max_files_matches
+        }
+        "read_project_snapshot" | "diff_project_snapshot" => {
+            let project_argument = "ecode_dir";
+            let matches_request = native_request_project_matches(call, payload, project_argument);
+            let request = &payload["request"];
+            let project_dir = request["projectDir"].as_str();
+            let explicit_finish_identity_matches = if command == "diff_project_snapshot" {
+                [
+                    ("snapshotPath", "snapshot_path"),
+                    ("workflowId", "workflow_id"),
+                ]
+                .iter()
+                .all(|(native, argument)| {
+                    call.arguments
+                        .get(*argument)
+                        .filter(|value| !value.is_null())
+                        .is_none_or(|value| {
+                            value
+                                .as_str()
+                                .map(str::trim)
+                                .is_some_and(|expected| request[*native].as_str() == Some(expected))
+                        })
+                })
+            } else {
+                true
+            };
+            matches_request
+                && explicit_finish_identity_matches
+                && (command != "diff_project_snapshot"
+                    || native_workflow_state_request_matches(call, payload))
+                && project_dir.is_some_and(|path| {
+                    native_project_read_is_allowed(scope_root, mode, call, path)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn ecode_internal_source_read_matches(call: &Call, payload: &Value) -> bool {
+    const MAX_SOURCE_CHARS: u64 = 8 * 1024 * 1024;
+
+    if !payload_has_only_fields(
+        payload,
+        &["filePath", "maxChars", "startChar", "startLine", "maxLines"],
+    ) {
+        return false;
+    }
+    let Some(file_path) = payload["filePath"].as_str() else {
+        return false;
+    };
+    let Some(max_chars) = payload["maxChars"].as_u64() else {
+        return false;
+    };
+    let Some(start_char) = payload["startChar"].as_u64() else {
+        return false;
+    };
+    let source = match canonical(Path::new(file_path)) {
+        Ok(path) if Path::new(file_path).is_absolute() => path,
+        _ => return false,
+    };
+    let include_modules = match call.arguments.get("include_modules") {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => value.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    let project_root_matches = if matches!(
+        call.tool.as_str(),
+        "analyze_ecode_project" | "inspect_ecode_context"
+    ) {
+        let Some(project_dir) = call.arguments["ecode_dir"].as_str().map(str::trim) else {
+            return false;
+        };
+        let Ok(project) = canonical(Path::new(project_dir)) else {
+            return false;
+        };
+        project.is_dir()
+            && call.ecode_read_roots.contains(&project)
+            && inside(&source, &project)
+            && crate::ecode_project::is_readable_source_path(&project, &source, include_modules)
+    } else {
+        call.tool == "start_project_closed_loop"
+            && call.ecode_read_roots.iter().any(|project| {
+                inside(&source, project)
+                    && crate::ecode_project::is_readable_source_path(
+                        project,
+                        &source,
+                        include_modules,
+                    )
+            })
+    };
+
+    project_root_matches
+        && (1..=MAX_SOURCE_CHARS).contains(&max_chars)
+        && start_char <= MAX_SOURCE_CHARS
+        && payload.get("startLine").is_none_or(Value::is_null)
+        && payload.get("maxLines").is_none_or(Value::is_null)
+}
+
+fn closed_loop_internal_read_matches(
+    scope_root: &Path,
+    mode: Mode,
+    call: &Call,
+    payload: &Value,
+) -> bool {
+    const HASH_READ_CHARS: u64 = 1;
+    const WORKFLOW_STATE_READ_CHARS: u64 = 8_000_000;
+
+    if !payload_has_only_fields(
+        payload,
+        &["filePath", "maxChars", "startChar", "startLine", "maxLines"],
+    ) || payload
+        .get("startChar")
+        .is_some_and(|value| !value.is_null())
+        || payload
+            .get("startLine")
+            .is_some_and(|value| !value.is_null())
+        || payload
+            .get("maxLines")
+            .is_some_and(|value| !value.is_null())
+    {
+        return false;
+    }
+    let Some(file_path) = payload["filePath"].as_str() else {
+        return false;
+    };
+    let Some(max_chars) = payload["maxChars"].as_u64() else {
+        return false;
+    };
+    let path = match canonical(Path::new(file_path)) {
+        Ok(path) if Path::new(file_path).is_absolute() => path,
+        _ => return false,
+    };
+
+    if max_chars == WORKFLOW_STATE_READ_CHARS {
+        return matches!(
+            call.tool.as_str(),
+            "finish_project_closed_loop" | "restore_project_snapshot"
+        ) && workflow_state_path_matches(call, &path);
+    }
+    if max_chars != HASH_READ_CHARS
+        || !matches!(
+            call.tool.as_str(),
+            "start_project_closed_loop" | "finish_project_closed_loop"
+        )
+    {
+        return false;
+    }
+    let Some(project_root) = closed_loop_project_root(scope_root, mode, call) else {
+        return false;
+    };
+    inside(&path, &project_root)
+}
+
+fn workflow_state_path_matches(call: &Call, actual: &Path) -> bool {
+    let expected = if let Some(path) = call.arguments["workflow_state_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        PathBuf::from(path)
+    } else {
+        let Some(project_dir) = call.arguments["ecode_dir"].as_str().map(str::trim) else {
+            return false;
+        };
+        let Some(workflow_id) = call.arguments["workflow_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+        else {
+            return false;
+        };
+        Path::new(project_dir)
+            .join(".eagent")
+            .join("closed-loop")
+            .join(format!("{workflow_id}.state.json"))
+    };
+    let Ok(expected) = canonical(&expected) else {
+        return false;
+    };
+    let Some(state_name) = actual.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(workflow_id) = state_name.strip_suffix(".state.json") else {
+        return false;
+    };
+    if workflow_id.is_empty()
+        || workflow_id.len() > 128
+        || !workflow_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || call.arguments["workflow_id"]
+            .as_str()
+            .is_some_and(|expected| expected.trim() != workflow_id)
+    {
+        return false;
+    }
+    let Some(project_dir) = actual
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    else {
+        return false;
+    };
+    canonical(project_dir).is_ok_and(|project| {
+        (call.arguments["ecode_dir"].as_str().is_none_or(|expected| {
+            canonical(Path::new(expected.trim())).is_ok_and(|expected| expected == project)
+        })) && expected == actual
+    })
+}
+
+fn closed_loop_project_root(scope_root: &Path, mode: Mode, call: &Call) -> Option<PathBuf> {
+    if call.tool == "start_project_closed_loop" {
+        return call.ecode_read_roots.first().cloned();
+    }
+    let project = if let Some(project_dir) = call.arguments["ecode_dir"].as_str().map(str::trim) {
+        PathBuf::from(project_dir)
+    } else {
+        let state_path = call.arguments["workflow_state_path"].as_str()?.trim();
+        Path::new(state_path)
+            .parent()?
+            .parent()?
+            .parent()?
+            .to_path_buf()
+    };
+    let project = canonical(&project).ok()?;
+    (project.is_dir() && native_project_read_is_allowed(scope_root, mode, call, project.to_str()?))
+        .then_some(project)
 }
 
 fn payload_has_only_fields(payload: &Value, allowed: &[&str]) -> bool {
     payload.as_object().is_some_and(|object| {
         object.keys().all(|key| {
-            matches!(key.as_str(), "agentPermission" | "requestId" | "request_id")
-                || allowed.contains(&key.as_str())
+            matches!(
+                key.as_str(),
+                "agentPermission" | "requestId" | "request_id" | "commandId"
+            ) || allowed.contains(&key.as_str())
         })
     })
 }
@@ -333,9 +881,8 @@ fn parsed_search_replace_patch(text: &str) -> Option<(String, String, String)> {
     if !(search_start < separator && separator < replace_end) {
         return None;
     }
-    let search = strip_one_line_ending_end(strip_one_line_ending_start(
-        &text[search_start..separator],
-    ));
+    let search =
+        strip_one_line_ending_end(strip_one_line_ending_start(&text[search_start..separator]));
     let replace_start = separator + "=======".len();
     let replace = strip_one_line_ending_end(strip_one_line_ending_start(
         &text[replace_start..replace_end],
@@ -425,16 +972,456 @@ fn direct_write_payload_matches(call: &Call, command: &str, payload: &Value) -> 
                     == query
                 && payload["maxItems"].as_u64() == max_items
         }
-        _ => true,
+        ("save_text_file", "write_text_file")
+        | ("apply_search_replace", "apply_text_patch_for_agent") => true,
+        ("export_efile_to_ecode", "export_efile_to_ecode") => native_arguments_match(
+            call,
+            payload,
+            &[("sourcePath", "target_path"), ("outputDir", "output_path")],
+        ),
+        ("generate_efile_from_ecode", "generate_efile_from_ecode") => {
+            native_arguments_match(
+                call,
+                payload,
+                &[("ecodeDir", "ecode_dir"), ("outputPath", "output_path")],
+            ) && native_optional_string_matches(call, payload, "outputPath", "output_path", "")
+        }
+        ("generate_efile_from_code", "generate_efile_from_code") => native_arguments_match(
+            call,
+            payload,
+            &[
+                ("code", "code"),
+                ("outputPath", "output_path"),
+                ("modulePaths", "module_paths"),
+            ],
+        ),
+        ("generate_gui_project", "generate_gui_project") => native_arguments_match(
+            call,
+            payload,
+            &[
+                ("project", "project"),
+                ("outputPath", "output_path"),
+                ("modulePaths", "module_paths"),
+            ],
+        ),
+        ("compile_efile", "compile_efile") => native_arguments_match(
+            call,
+            payload,
+            &[
+                ("sourcePath", "target_path"),
+                ("outputPath", "output_path"),
+                ("staticLink", "static_link"),
+                ("modulePaths", "module_paths"),
+            ],
+        ),
+        ("build_ecode_project", "generate_efile_from_ecode") => {
+            native_arguments_match(
+                call,
+                payload,
+                &[
+                    ("ecodeDir", "ecode_dir"),
+                    ("outputPath", "source_output_path"),
+                ],
+            ) && native_optional_string_matches(
+                call,
+                payload,
+                "outputPath",
+                "source_output_path",
+                "",
+            )
+        }
+        ("build_ecode_project", "compile_efile") => {
+            native_arguments_match(
+                call,
+                payload,
+                &[
+                    ("sourcePath", "generated_source_path"),
+                    ("outputPath", "exe_output_path"),
+                    ("staticLink", "static_link"),
+                    ("modulePaths", "module_paths"),
+                ],
+            ) && payload["staticLink"].as_bool()
+                == Some(call.arguments["static_link"].as_bool().unwrap_or(true))
+        }
+        ("build_original_efile_baseline", "export_efile_to_ecode") => {
+            native_arguments_match(call, payload, &[("sourcePath", "target_path")])
+        }
+        ("build_original_efile_baseline", "generate_efile_from_ecode") => {
+            native_arguments_match(call, payload, &[("outputPath", "output_path")])
+        }
+        ("build_original_efile_baseline", "compile_efile") => {
+            native_arguments_match(
+                call,
+                payload,
+                &[
+                    ("staticLink", "static_link"),
+                    ("modulePaths", "module_paths"),
+                ],
+            ) && payload["staticLink"].as_bool()
+                == Some(call.arguments["static_link"].as_bool().unwrap_or(true))
+        }
+        ("start_project_closed_loop", "parse_efile") => {
+            native_arguments_match(call, payload, &[("filePath", "target_path")])
+        }
+        ("start_project_closed_loop", "export_efile_to_ecode") => {
+            native_arguments_match(call, payload, &[("sourcePath", "target_path")])
+        }
+        ("start_project_closed_loop", "snapshot_project") => {
+            native_request_project_matches(call, payload, "ecode_dir")
+        }
+        ("finish_project_closed_loop", "generate_efile_from_ecode") => native_arguments_match(
+            call,
+            payload,
+            &[
+                ("ecodeDir", "ecode_dir"),
+                ("outputPath", "source_output_path"),
+            ],
+        ),
+        ("finish_project_closed_loop", "compile_efile") => {
+            native_arguments_match(
+                call,
+                payload,
+                &[
+                    ("sourcePath", "generated_source_path"),
+                    ("outputPath", "exe_output_path"),
+                    ("staticLink", "static_link"),
+                    ("modulePaths", "module_paths"),
+                ],
+            ) && payload["staticLink"].as_bool()
+                == Some(call.arguments["static_link"].as_bool().unwrap_or(true))
+        }
+        ("closed_loop_build", "generate_efile_from_code") => {
+            native_arguments_match(call, payload, &[("code", "code")])
+        }
+        ("closed_loop_build", "compile_efile") => {
+            native_arguments_match(
+                call,
+                payload,
+                &[
+                    ("sourcePath", "generated_source_path"),
+                    ("outputPath", "generated_exe_path"),
+                    ("staticLink", "static_link"),
+                    ("modulePaths", "module_paths"),
+                ],
+            ) && payload["staticLink"].as_bool() == Some(true)
+        }
+        ("restore_project_snapshot", "restore_project_snapshot") => {
+            native_request_restore_matches(call, payload)
+        }
+        ("start_project_closed_loop", "write_text_file") => {
+            workflow_state_write_path_matches(call, payload, &["state.json"])
+        }
+        ("finish_project_closed_loop", "write_text_file") => {
+            workflow_state_write_path_matches(call, payload, &["state.json", "build-report.json"])
+        }
+        _ => false,
     }
+}
+
+/// Compare native payload fields with the corresponding explicit tool arguments.
+/// Executors may derive omitted optional values from application settings, prior
+/// command results, or runtime context, so only arguments present on the tool call
+/// can be checked here.
+fn native_arguments_match(call: &Call, payload: &Value, fields: &[(&str, &str)]) -> bool {
+    payload_has_only_fields(payload, &fields.iter().map(|(native, _)| *native).collect::<Vec<_>>())
+        && fields.iter().all(|(native, argument)| {
+        call.arguments
+            .get(*argument)
+            .filter(|expected| !expected.is_null())
+            .is_none_or(|expected| {
+                if *native == "modulePaths" {
+                    let expected = expected.as_array();
+                    let actual = payload.get(*native).and_then(Value::as_array);
+                    matches!((expected, actual), (Some(expected), Some(actual)) if expected.iter().all(|item| actual.contains(item)))
+                } else {
+                    payload.get(*native) == Some(expected)
+                }
+            })
+        })
+}
+
+fn native_optional_string_matches(
+    call: &Call,
+    payload: &Value,
+    native_field: &str,
+    argument: &str,
+    default: &str,
+) -> bool {
+    let expected = call.arguments[argument]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default);
+    payload.get(native_field).and_then(Value::as_str) == Some(expected)
+}
+
+fn native_request_project_matches(call: &Call, payload: &Value, argument: &str) -> bool {
+    payload_has_only_fields(payload, &["request"])
+        && payload["request"].is_object()
+        && call
+            .arguments
+            .get(argument)
+            .is_none_or(|expected| payload["request"].get("projectDir") == Some(expected))
+        && payload["request"].get("projectDir").is_some()
+        && payload["request"].get("snapshotPath").is_some()
+        && payload["request"].get("workflowId").is_some()
+        && payload_has_only_fields(
+            &payload["request"],
+            &["projectDir", "snapshotPath", "workflowId"],
+        )
+        && snapshot_identity_path_matches(
+            &payload["request"],
+            call.arguments.get(argument).and_then(Value::as_str),
+        )
+}
+
+fn native_request_restore_matches(call: &Call, payload: &Value) -> bool {
+    if !payload_has_only_fields(payload, &["request"]) || !payload["request"].is_object() {
+        return false;
+    }
+    let request = &payload["request"];
+    if !payload_has_only_fields(
+        request,
+        &[
+            "projectDir",
+            "snapshotPath",
+            "workflowId",
+            "expectedCurrentHashes",
+            "allowCreateDeleted",
+        ],
+    ) || ![
+        "projectDir",
+        "snapshotPath",
+        "workflowId",
+        "expectedCurrentHashes",
+        "allowCreateDeleted",
+    ]
+    .iter()
+    .all(|field| request.get(*field).is_some())
+    {
+        return false;
+    }
+    let explicit_identity_matches = [
+        ("projectDir", "ecode_dir"),
+        ("snapshotPath", "snapshot_path"),
+        ("workflowId", "workflow_id"),
+    ]
+    .iter()
+    .all(|(native, argument)| {
+        call.arguments
+            .get(*argument)
+            .filter(|value| !value.is_null())
+            .is_none_or(|value| request.get(*native) == Some(value))
+    });
+    let snapshot_path_matches = snapshot_identity_path_matches(
+        request,
+        call.arguments.get("ecode_dir").and_then(Value::as_str),
+    );
+    let expected_hashes_match = call.arguments["expected_current_hashes"]
+        .as_array()
+        .is_some_and(|entries| {
+            let expected = entries
+                .iter()
+                .map(|entry| {
+                    let relative_path = entry["relative_path"].as_str()?.trim().replace('\\', "/");
+                    let current_hash = match entry.get("current_hash")? {
+                        Value::Null => Value::Null,
+                        Value::String(value) if value == "missing" => Value::Null,
+                        value => value.clone(),
+                    };
+                    Some(json!({"relativePath":relative_path,"currentHash":current_hash}))
+                })
+                .collect::<Option<Vec<_>>>();
+            expected.as_ref() == request["expectedCurrentHashes"].as_array()
+        });
+    explicit_identity_matches
+        && snapshot_path_matches
+        && expected_hashes_match
+        && request["allowCreateDeleted"].as_bool()
+            == Some(
+                call.arguments["allow_create_deleted"]
+                    .as_bool()
+                    .unwrap_or(false),
+            )
+}
+
+fn snapshot_identity_path_matches(request: &Value, ecode_dir: Option<&str>) -> bool {
+    let (Some(ecode_dir), Some(snapshot_path), Some(workflow_id)) = (
+        ecode_dir,
+        request.get("snapshotPath").and_then(Value::as_str),
+        request.get("workflowId").and_then(Value::as_str),
+    ) else {
+        return true;
+    };
+    if !workflow_id
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-')
+    {
+        return false;
+    }
+    let expected_dir = Path::new(ecode_dir).join(".eagent").join("closed-loop");
+    let Ok(expected_dir) = canonical(&expected_dir) else {
+        return false;
+    };
+    let snapshot_path = Path::new(snapshot_path);
+    let Some(file_name) = snapshot_path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    file_name == format!("{workflow_id}.snapshot.json")
+        && snapshot_path
+            .parent()
+            .is_some_and(|parent| canonical(parent).is_ok_and(|parent| parent == expected_dir))
+}
+
+fn workflow_state_write_path_matches(call: &Call, payload: &Value, suffixes: &[&str]) -> bool {
+    if !payload_has_only_fields(
+        payload,
+        &["filePath", "content", "encoding", "expectedHash"],
+    ) {
+        return false;
+    }
+    let Some(file_path) = payload.get("filePath").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(content) = payload.get("content").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(document) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    let Some(workflow_id) = document["workflowId"].as_str() else {
+        return false;
+    };
+    if workflow_id.is_empty()
+        || workflow_id.len() > 128
+        || !workflow_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        || call.arguments["workflow_id"]
+            .as_str()
+            .is_some_and(|expected| expected.trim() != workflow_id)
+    {
+        return false;
+    }
+
+    let project = if call.tool == "start_project_closed_loop" {
+        let Some(project) = call.ecode_read_roots.first() else {
+            return false;
+        };
+        project.clone()
+    } else if let Some(project) = call.arguments["ecode_dir"].as_str() {
+        let Ok(project) = canonical(Path::new(project.trim())) else {
+            return false;
+        };
+        project
+    } else {
+        let Some(state_path) = call.arguments["workflow_state_path"].as_str() else {
+            return false;
+        };
+        let Some(project) = Path::new(state_path)
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        else {
+            return false;
+        };
+        let Ok(project) = canonical(project) else {
+            return false;
+        };
+        project
+    };
+    if !project.is_dir()
+        || document["ecodeDir"]
+            .as_str()
+            .is_none_or(|path| !canonical(Path::new(path)).is_ok_and(|path| path == project))
+    {
+        return false;
+    }
+
+    let workflow_dir = project.join(".eagent").join("closed-loop");
+    let Ok(workflow_dir) = canonical(&workflow_dir) else {
+        return false;
+    };
+    if !inside(&workflow_dir, &project) {
+        return false;
+    }
+    let expected_state = workflow_dir.join(format!("{workflow_id}.state.json"));
+    if call.arguments["workflow_state_path"]
+        .as_str()
+        .is_some_and(|path| !canonical(Path::new(path)).is_ok_and(|path| path == expected_state))
+    {
+        return false;
+    }
+    let snapshot_path = workflow_dir.join(format!("{workflow_id}.snapshot.json"));
+    if document["snapshotPath"]
+        .as_str()
+        .is_none_or(|path| !canonical(Path::new(path)).is_ok_and(|path| path == snapshot_path))
+    {
+        return false;
+    }
+
+    let expected_file_name = if let Some(state_path) = document["statePath"].as_str() {
+        if !suffixes.contains(&"state.json")
+            || !canonical(Path::new(state_path)).is_ok_and(|path| path == expected_state)
+        {
+            return false;
+        }
+        format!("{workflow_id}.state.json")
+    } else if suffixes.contains(&"build-report.json") {
+        format!("{workflow_id}.build-report.json")
+    } else {
+        return false;
+    };
+    let Ok(expected_file) = canonical(&workflow_dir.join(expected_file_name)) else {
+        return false;
+    };
+    canonical(Path::new(file_path)).is_ok_and(|file_path| {
+        file_path == expected_file && file_path.parent() == Some(workflow_dir.as_path())
+    })
+}
+
+fn approved_output_targets_match(call: &Call, command: &str, payload: &Value) -> bool {
+    let argument = match (call.tool.as_str(), command) {
+        ("export_efile_to_ecode", "export_efile_to_ecode") => Some("output_path"),
+        ("generate_efile_from_ecode", "generate_efile_from_ecode") => Some("output_path"),
+        ("generate_efile_from_code", "generate_efile_from_code") => Some("output_path"),
+        ("generate_gui_project", "generate_gui_project") => Some("output_path"),
+        ("compile_efile", "compile_efile") => Some("output_path"),
+        ("build_ecode_project", "generate_efile_from_ecode") => Some("source_output_path"),
+        ("build_ecode_project", "compile_efile") => Some("exe_output_path"),
+        ("finish_project_closed_loop", "generate_efile_from_ecode") => Some("source_output_path"),
+        ("finish_project_closed_loop", "compile_efile") => Some("exe_output_path"),
+        _ => None,
+    };
+    let Some(argument) = argument else {
+        return true;
+    };
+    let Some(expected) = call.arguments.get(argument).and_then(Value::as_str) else {
+        return true;
+    };
+    let native_field = if command == "export_efile_to_ecode" {
+        "outputDir"
+    } else {
+        "outputPath"
+    };
+    let Some(actual) = payload.get(native_field).and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(expected) = canonical(Path::new(expected)) else {
+        return false;
+    };
+    let Ok(actual) = canonical(Path::new(actual)) else {
+        return false;
+    };
+    call.paths.contains(&expected) && expected == actual
 }
 
 /// Commands whose permission payload is path-heavy. Their full check canonicalizes
 /// every source/destination on disk, which must not happen inside the synchronous
-/// Wry WebView2 IPC callback. Each name here must accept
-/// `agent_permission: Option<Value>` and await [`check_invoke_deferred`] before any
-/// lock, side effect or other command work; a name without that hand-off would be
-/// an unvalidated bypass, so keep this list and those signatures in sync.
+/// Wry WebView2 IPC callback. Each name here accepts `agent_permission: Option<Value>`
+/// and awaits [`check_invoke_deferred`] before path-dependent work. `agent_terminal_open`
+/// snapshots its scope lease first, releases the registry lock, then awaits the check
+/// so PTY publication remains bound to the same scope generation.
 const DEFERRED_PATH_COMMANDS: &[&str] = &[
     "apply_batch_edit_for_agent",
     "write_text_file",
@@ -490,11 +1477,61 @@ pub fn json_without_nulls<T: serde::Serialize>(value: &T) -> Result<Value, Strin
 }
 
 pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
+    if (READ_COMMANDS.contains(&command) || WRITE_COMMANDS.contains(&command))
+        && payload.get("agentPermission").is_some()
+    {
+        let permission = payload.get("agentPermission").ok_or("缺少调用许可")?;
+        let scope_id = field(permission, "scopeId")?;
+        let call_id = field(permission, "callId")?;
+        let command_id = payload
+            .get("commandId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload["agentPermission"]
+                    .get("commandId")
+                    .and_then(Value::as_str)
+            })
+            .ok_or("缺少原生命令许可")?;
+        let normalized = native_command_payload(payload);
+        {
+            let scopes = SCOPES.lock().map_err(|_| "权限表无法锁定")?;
+            let scope = scopes.get(scope_id).ok_or("原生权限作用域已失效")?;
+            let call = scope.calls.get(call_id).ok_or("原生调用权限已失效")?;
+            let permit = call
+                .native_commands
+                .get(command_id)
+                .ok_or("原生命令许可已失效或已使用")?;
+            if permit.command != command || permit.payload != normalized {
+                return Err("原生命令许可与参数不匹配".into());
+            }
+        }
+        check_invoke_inner(command, payload)?;
+        let mut scopes = SCOPES.lock().map_err(|_| "权限表无法锁定")?;
+        let call = scopes
+            .get_mut(scope_id)
+            .and_then(|scope| scope.calls.get_mut(call_id))
+            .ok_or("原生调用权限已失效")?;
+        let permit = call
+            .native_commands
+            .remove(command_id)
+            .ok_or("原生命令许可已使用")?;
+        if permit.command != command || permit.payload != normalized {
+            return Err("原生命令许可与参数不匹配".into());
+        }
+        return Ok(());
+    }
+    check_invoke_inner(command, payload)
+}
+
+fn check_invoke_inner(command: &str, payload: &Value) -> Result<(), String> {
     let Some(permission) = payload.get("agentPermission") else {
         if command.starts_with("agent_terminal_") {
             return Err("Agent终端需要有效调用许可".into());
         }
-        if matches!(command, "read_window_controls_for_agent" | "edit_window_controls_for_agent") {
+        if matches!(
+            command,
+            "read_window_controls_for_agent" | "edit_window_controls_for_agent"
+        ) {
             return Err("窗口控件工具需要有效调用许可".into());
         }
         return Ok(());
@@ -513,14 +1550,19 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
     if command == "read_window_controls_for_agent" || command == "edit_window_controls_for_agent" {
         let path = Path::new(field(payload, "filePath")?);
         let approved_path = Path::new(field(&call.arguments, "path")?);
-        if !path.is_absolute() || !approved_path.is_absolute() || canonical(path)? != canonical(approved_path)? {
+        if !path.is_absolute()
+            || !approved_path.is_absolute()
+            || canonical(path)? != canonical(approved_path)?
+        {
             return Err("窗口控件文件与调用许可不匹配".into());
         }
         if command == "read_window_controls_for_agent" {
             if call.tool != "read_window_controls"
                 || payload["selector"] != call.arguments["selector"]
-                || payload["offset"].as_u64().unwrap_or(0) != call.arguments["offset"].as_u64().unwrap_or(0)
-                || payload["limit"].as_u64().unwrap_or(100) != call.arguments["limit"].as_u64().unwrap_or(100)
+                || payload["offset"].as_u64().unwrap_or(0)
+                    != call.arguments["offset"].as_u64().unwrap_or(0)
+                || payload["limit"].as_u64().unwrap_or(100)
+                    != call.arguments["limit"].as_u64().unwrap_or(100)
             {
                 return Err("窗口读取参数与调用许可不匹配".into());
             }
@@ -544,7 +1586,8 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
             if !call.paths.contains(&target) {
                 return Err("窗口编辑目标与调用许可不匹配".into());
             }
-            if scope.mode == Mode::WorkspaceWrite && !inside(&target, &scope.root) && !call.approved {
+            if scope.mode == Mode::WorkspaceWrite && !inside(&target, &scope.root) && !call.approved
+            {
                 return Err("本次窗口编辑超出工作区，需要用户批准".into());
             }
         }
@@ -638,6 +1681,11 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
         return Ok(());
     }
     if READ_COMMANDS.contains(&command) {
+        if !native_read_command_matches_tool(&call.tool, command)
+            || !direct_read_payload_matches(&scope.root, scope.mode, call, command, payload)
+        {
+            return Err("读取参数与调用许可不匹配".into());
+        }
         return Ok(());
     }
     if !WRITE_COMMANDS.contains(&command) {
@@ -652,13 +1700,15 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
     if call.tool == "save_text_file" && !save_text_file_payload_matches(call, payload) {
         return Err("写入参数与调用许可不匹配".into());
     }
-    if call.tool == "apply_search_replace"
-        && !apply_search_replace_payload_matches(call, payload)
-    {
+    if call.tool == "apply_search_replace" && !apply_search_replace_payload_matches(call, payload) {
         return Err("补丁参数与调用许可不匹配".into());
     }
     if !direct_write_payload_matches(call, command, payload) {
         return Err("原生命令参数与调用许可不匹配".into());
+    }
+    if scope.mode == Mode::WorkspaceWrite && !approved_output_targets_match(call, command, payload)
+    {
+        return Err("输出目标与批准调用不匹配".into());
     }
     let safe_file_write = (command == "write_text_file" && call.tool == "save_text_file")
         || (command == "apply_text_patch_for_agent" && call.tool == "apply_search_replace");
@@ -715,6 +1765,29 @@ mod tests {
         fn permission(&self, call: &str) -> Value {
             json!({"scopeId":self.id,"callId":call})
         }
+    }
+
+    fn authorize_native(scope: &ToolScope, call_id: &str, command: &str, payload: &Value) -> Value {
+        authorize_native_for(&scope.id, call_id, command, payload)
+    }
+
+    fn authorize_native_for(
+        scope_id: &str,
+        call_id: &str,
+        command: &str,
+        payload: &Value,
+    ) -> Value {
+        let result = issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope_id,
+            "callId":call_id,
+            "command":command,
+            "payload":payload
+        }))
+        .unwrap();
+        let mut payload = payload.clone();
+        payload["commandId"] = result["commandId"].clone();
+        payload
     }
     impl Drop for ToolScope {
         fn drop(&mut self) {
@@ -940,21 +2013,44 @@ mod tests {
             let scope = ToolScope::new(mode);
             let source = scope.root.join("window.xml");
             let operations = json!([{"op":"delete","target":{"name":"B"}}]);
-            let args = json!({"path":source,"expected_hash":"a".repeat(64),"operations":operations});
-            scope.call("edit", "edit_window_controls", args.clone(), false, false, json!([{"path":source,"write":true}]));
+            let args =
+                json!({"path":source,"expected_hash":"a".repeat(64),"operations":operations});
+            scope.call(
+                "edit",
+                "edit_window_controls",
+                args.clone(),
+                false,
+                false,
+                json!([{"path":source,"write":true}]),
+            );
             let payload = json!({"agentPermission":scope.permission("edit"),"filePath":source,"expectedHash":"a".repeat(64),"operations":operations,"dryRun":false});
             check_invoke("edit_window_controls_for_agent", &payload).unwrap();
-            for (key,value) in [
+            for (key, value) in [
                 ("filePath", json!(scope.root.join("other.xml"))),
                 ("expectedHash", json!("b".repeat(64))),
-                ("operations", json!([{"op":"delete","target":{"name":"other"}}])),
+                (
+                    "operations",
+                    json!([{"op":"delete","target":{"name":"other"}}]),
+                ),
                 ("dryRun", json!(true)),
             ] {
-                let mut changed = payload.clone(); changed[key] = value;
-                assert!(check_invoke("edit_window_controls_for_agent", &changed).is_err(), "{key}");
+                let mut changed = payload.clone();
+                changed[key] = value;
+                assert!(
+                    check_invoke("edit_window_controls_for_agent", &changed).is_err(),
+                    "{key}"
+                );
             }
-            scope.call("unplanned", "edit_window_controls", args, false, false, json!([]));
-            let mut no_path = payload.clone(); no_path["agentPermission"] = scope.permission("unplanned");
+            scope.call(
+                "unplanned",
+                "edit_window_controls",
+                args,
+                false,
+                false,
+                json!([]),
+            );
+            let mut no_path = payload.clone();
+            no_path["agentPermission"] = scope.permission("unplanned");
             assert!(check_invoke("edit_window_controls_for_agent", &no_path).is_err());
             prepare_runtime(&json!({"operation":"scope.update","scopeId":scope.id,"permissionMode":"read-only"})).unwrap();
             assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
@@ -963,22 +2059,40 @@ mod tests {
 
     #[test]
     fn window_preview_and_read_cannot_be_reused_for_a_write() {
-        for command in ["read_window_controls_for_agent", "edit_window_controls_for_agent"] {
+        for command in [
+            "read_window_controls_for_agent",
+            "edit_window_controls_for_agent",
+        ] {
             assert!(check_invoke(command, &json!({})).is_err());
         }
         let scope = ToolScope::new("read-only");
         let source = scope.root.join("window.xml");
         let operations = json!([{"op":"delete","target":{"name":"B"}}]);
         let args = json!({"path":source,"expected_hash":"a".repeat(64),"operations":operations});
-        scope.call("preview", "preview_window_control_edit", args, true, false, json!([]));
+        scope.call(
+            "preview",
+            "preview_window_control_edit",
+            args,
+            true,
+            false,
+            json!([]),
+        );
         let mut payload = json!({"agentPermission":scope.permission("preview"),"filePath":source,"expectedHash":"a".repeat(64),"operations":operations,"dryRun":true});
         check_invoke("edit_window_controls_for_agent", &payload).unwrap();
         payload["dryRun"] = json!(false);
         assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
-        scope.call("read", "read_window_controls", json!({"path":source}), true, false, json!([]));
+        scope.call(
+            "read",
+            "read_window_controls",
+            json!({"path":source}),
+            true,
+            false,
+            json!([]),
+        );
         let read = json!({"agentPermission":scope.permission("read"),"filePath":source,"selector":null,"offset":0,"limit":100});
         check_invoke("read_window_controls_for_agent", &read).unwrap();
-        let mut changed = read.clone(); changed["selector"] = json!({"name":"other"});
+        let mut changed = read.clone();
+        changed["selector"] = json!({"name":"other"});
         assert!(check_invoke("read_window_controls_for_agent", &changed).is_err());
         payload["agentPermission"] = scope.permission("read");
         assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
@@ -987,9 +2101,20 @@ mod tests {
     #[test]
     fn external_window_write_requires_the_same_approved_plan() {
         let scope = ToolScope::new("workspace-write");
-        let source = scope.root.parent().unwrap().join(format!("{}.xml",scope.id));
+        let source = scope
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("{}.xml", scope.id));
         let args = json!({"path":source,"expected_hash":"a".repeat(64),"operations":[{"op":"delete","target":{"name":"B"}}]});
-        scope.call("external", "edit_window_controls", args.clone(), false, false, json!([{"path":source,"write":true}]));
+        scope.call(
+            "external",
+            "edit_window_controls",
+            args.clone(),
+            false,
+            false,
+            json!([{"path":source,"write":true}]),
+        );
         let payload = json!({"agentPermission":scope.permission("external"),"filePath":source,"expectedHash":args["expected_hash"],"operations":args["operations"],"dryRun":false});
         assert!(check_invoke("edit_window_controls_for_agent", &payload).is_err());
         prepare_runtime(&json!({"operation":"scope.call.approve","scopeId":scope.id,"callId":"external","toolName":"edit_window_controls","arguments":args})).unwrap();
@@ -1014,7 +2139,12 @@ mod tests {
         prepare_runtime(&json!({"operation":"scope.open","scopeId":scope,"workspaceRoot":root,"permissionMode":"workspace-write"})).unwrap();
         let call = json!({"operation":"scope.call.open","scopeId":scope,"callId":"one","toolName":"save_text_file","arguments":args,"readOnly":false,"unconfined":false,"paths":[{"path":path,"write":true}]});
         prepare_runtime(&call).unwrap();
-        let payload = json!({"agentPermission":{"scopeId":scope,"callId":"one"},"filePath":path,"content":"approved","encoding":null,"expectedHash":null});
+        let payload = authorize_native_for(
+            scope,
+            "one",
+            "write_text_file",
+            &json!({"agentPermission":{"scopeId":scope,"callId":"one"},"filePath":path,"content":"approved","encoding":null,"expectedHash":null}),
+        );
         check_invoke("write_text_file", &payload).unwrap();
         let mut changed = payload.clone();
         changed["content"] = json!("different");
@@ -1024,7 +2154,12 @@ mod tests {
         let outside = root.parent().unwrap().join("permission-native-outside.txt");
         let outside_args = json!({"path":outside,"content":"outside"});
         prepare_runtime(&json!({"operation":"scope.call.open","scopeId":scope,"callId":"external","toolName":"save_text_file","arguments":outside_args,"readOnly":false,"unconfined":false,"paths":[{"path":outside,"write":true}]})).unwrap();
-        let outside_payload = json!({"agentPermission":{"scopeId":scope,"callId":"external"},"filePath":outside,"content":"outside","encoding":null,"expectedHash":null});
+        let outside_payload = authorize_native_for(
+            scope,
+            "external",
+            "write_text_file",
+            &json!({"agentPermission":{"scopeId":scope,"callId":"external"},"filePath":outside,"content":"outside","encoding":null,"expectedHash":null}),
+        );
         assert!(check_invoke("write_text_file", &outside_payload).is_err());
         assert!(prepare_runtime(&json!({"operation":"scope.call.approve","scopeId":scope,"callId":"external","toolName":"save_text_file","arguments":{"path":outside,"content":"changed"}})).is_err());
         prepare_runtime(&json!({"operation":"scope.call.approve","scopeId":scope,"callId":"external","toolName":"save_text_file","arguments":outside_args})).unwrap();
@@ -1077,14 +2212,20 @@ mod tests {
         }))
         .unwrap();
 
-        let payload = json!({
-            "agentPermission":scope.permission("save"),
-            "filePath":path,
-            "content":"approved",
-            "expectedHash":"before",
-            "encoding":"utf-8"
-        });
+        let payload = authorize_native(
+            &scope,
+            "save",
+            "write_text_file",
+            &json!({
+                "agentPermission":scope.permission("save"),
+                "filePath":path,
+                "content":"approved",
+                "expectedHash":"before",
+                "encoding":"utf-8"
+            }),
+        );
         check_invoke("write_text_file", &payload).unwrap();
+        assert!(check_invoke("write_text_file", &payload).is_err());
 
         // Even a fully approved token from a write tool cannot be replayed as a
         // different native write command in full-access mode.
@@ -1102,9 +2243,617 @@ mod tests {
         }
         let mut extra = payload.clone();
         extra["requestId"] = json!("transport-only");
+        let mut extra = authorize_native(&scope, "save", "write_text_file", &extra);
         check_invoke("write_text_file", &extra).unwrap();
         extra["unexpected"] = json!(true);
         assert!(check_invoke("write_text_file", &extra).is_err());
+    }
+
+    #[test]
+    fn native_command_permit_is_payload_exact_and_one_use() {
+        let scope = ToolScope::new("danger-full-access");
+        let path = scope.root.join("one-use.txt");
+        scope.call(
+            "write",
+            "save_text_file",
+            json!({"path":path,"content":"approved"}),
+            false,
+            false,
+            json!([{"path":path,"write":true}]),
+        );
+        let payload = authorize_native(
+            &scope,
+            "write",
+            "write_text_file",
+            &json!({
+                "agentPermission":scope.permission("write"),
+                "filePath":path,
+                "content":"approved",
+                "encoding":null,
+                "expectedHash":null
+            }),
+        );
+        check_invoke("write_text_file", &payload).unwrap();
+        assert!(check_invoke("write_text_file", &payload).is_err());
+
+        let payload = authorize_native(
+            &scope,
+            "write",
+            "write_text_file",
+            &json!({
+                "agentPermission":scope.permission("write"),
+                "filePath":path,
+                "content":"approved",
+                "encoding":null,
+                "expectedHash":null
+            }),
+        );
+        let mut changed = payload.clone();
+        changed["content"] = json!("changed");
+        assert!(check_invoke("write_text_file", &changed).is_err());
+        check_invoke("write_text_file", &payload).unwrap();
+    }
+
+    #[test]
+    fn native_read_permits_bind_tool_and_arguments() {
+        let scope = ToolScope::new("danger-full-access");
+        let path = scope.root.join("read.txt");
+        scope.call(
+            "read",
+            "read_file",
+            json!({
+                "file_path":path,
+                "max_chars":4,
+                "start_char":null,
+                "start_line":null,
+                "max_lines":null
+            }),
+            true,
+            false,
+            json!([{"path":path,"write":false}]),
+        );
+        let payload = authorize_native(
+            &scope,
+            "read",
+            "read_text_file_for_agent",
+            &json!({
+                "agentPermission":scope.permission("read"),
+                "filePath":path,
+                "maxChars":4,
+                "startChar":null,
+                "startLine":null,
+                "maxLines":null
+            }),
+        );
+        check_invoke("read_text_file_for_agent", &payload).unwrap();
+        assert!(check_invoke("read_text_file_for_agent", &payload).is_err());
+
+        let other = scope.root.join("other.txt");
+        let mismatched = json!({
+            "agentPermission":scope.permission("read"),
+            "filePath":other,
+            "maxChars":4,
+            "startChar":null,
+            "startLine":null,
+            "maxLines":null
+        });
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"read",
+            "command":"read_text_file_for_agent",
+            "payload":mismatched
+        }))
+        .is_err());
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"read",
+            "command":"list_workspace_directory",
+            "payload":json!({"root":scope.root,"directory":null,"offset":0})
+        }))
+        .is_err());
+
+        scope.call(
+            "summary",
+            "summarize_ecode_project",
+            json!({"ecode_dir":scope.root,"include_modules":false,"max_files":null}),
+            true,
+            false,
+            json!([{"path":scope.root,"write":false}]),
+        );
+        let summary = authorize_native(
+            &scope,
+            "summary",
+            "summarize_ecode_project_for_agent",
+            &json!({
+                "agentPermission":scope.permission("summary"),
+                "ecodeDir":scope.root,
+                "includeModules":false,
+                "maxFiles":null
+            }),
+        );
+        check_invoke("summarize_ecode_project_for_agent", &summary).unwrap();
+
+        scope.call(
+            "scan",
+            "scan_easy_language_env",
+            json!({}),
+            true,
+            false,
+            json!([]),
+        );
+        let scan = authorize_native(
+            &scope,
+            "scan",
+            "scan_easy_language_env",
+            &json!({"agentPermission":scope.permission("scan")}),
+        );
+        check_invoke("scan_easy_language_env", &scan).unwrap();
+    }
+
+    #[test]
+    fn jingyi_search_native_permits_bind_query_and_limit() {
+        let scope = ToolScope::new("read-only");
+        scope.call(
+            "jingyi",
+            "search_jingyi_module",
+            json!({"query":"网页_访问", "limit":4}),
+            true,
+            false,
+            json!([]),
+        );
+
+        let payload = authorize_native(
+            &scope,
+            "jingyi",
+            "search_jingyi_module_rust",
+            &json!({
+                "agentPermission":scope.permission("jingyi"),
+                "query":"网页_访问",
+                "limit":4
+            }),
+        );
+        check_invoke("search_jingyi_module_rust", &payload).unwrap();
+
+        for changed in [
+            json!({"agentPermission":scope.permission("jingyi"),"query":"其他命令","limit":4}),
+            json!({"agentPermission":scope.permission("jingyi"),"query":"网页_访问","limit":5}),
+        ] {
+            assert!(issue_native_command(&json!({
+                "operation":"scope.command.open",
+                "scopeId":scope.id,
+                "callId":"jingyi",
+                "command":"search_jingyi_module_rust",
+                "payload":changed
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn ecode_analysis_reads_are_bound_to_the_selected_project() {
+        let scope = ToolScope::new("workspace-write");
+        let project = scope.root.join("ecode-project");
+        let source = project.join("src").join("main.txt");
+        let excluded_source = project.join("target").join("src").join("hidden.txt");
+        let case_variant_git_source = project.join(".GIT").join("src").join("hidden.txt");
+        let case_variant_target_source = project.join("Target").join("src").join("hidden.txt");
+        let legacy_source = project.join("legacy.e.txt");
+        let env_file = project.join(".env");
+        let project_metadata = project.join("project").join("_meta.json");
+        let module_source = project
+            .join("ecom")
+            .join("sample")
+            .join("src")
+            .join("module.txt");
+        let sibling = scope
+            .root
+            .join("ecode-project-sibling")
+            .join("src")
+            .join("main.txt");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(excluded_source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(case_variant_git_source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(case_variant_target_source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(project_metadata.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(module_source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "项目源码").unwrap();
+        std::fs::write(&excluded_source, "构建目录中的伪源码").unwrap();
+        std::fs::write(&case_variant_git_source, "Git目录中的伪源码").unwrap();
+        std::fs::write(&case_variant_target_source, "构建目录中的伪源码").unwrap();
+        std::fs::write(&legacy_source, "旧版项目源码").unwrap();
+        std::fs::write(&env_file, "SECRET=value").unwrap();
+        std::fs::write(&project_metadata, "{\"id\":\"native\"}").unwrap();
+        std::fs::write(&module_source, "模块源码").unwrap();
+        std::fs::write(&sibling, "项目外源码").unwrap();
+
+        for (call_id, tool) in [
+            ("analyze", "analyze_ecode_project"),
+            ("inspect", "inspect_ecode_context"),
+        ] {
+            scope.call(
+                call_id,
+                tool,
+                json!({
+                    "ecode_dir":project,
+                    "include_modules":false,
+                    "max_files":null
+                }),
+                true,
+                false,
+                json!([{"path":project,"write":false}]),
+            );
+
+            let summary = authorize_native(
+                &scope,
+                call_id,
+                "summarize_ecode_project_for_agent",
+                &json!({
+                    "agentPermission":scope.permission(call_id),
+                    "ecodeDir":project,
+                    "includeModules":false,
+                    "maxFiles":0
+                }),
+            );
+            check_invoke("summarize_ecode_project_for_agent", &summary).unwrap();
+
+            for (start_char, max_chars) in [(0, 240_000), (240_000, 120_000)] {
+                let read = authorize_native(
+                    &scope,
+                    call_id,
+                    "read_text_file_for_agent",
+                    &json!({
+                        "agentPermission":scope.permission(call_id),
+                        "filePath":source,
+                        "maxChars":max_chars,
+                        "startChar":start_char
+                    }),
+                );
+                check_invoke("read_text_file_for_agent", &read).unwrap();
+            }
+
+            for invalid in [
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":sibling,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":source,
+                    "maxChars":8_388_609,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":source,
+                    "maxChars":240_000,
+                    "startChar":0,
+                    "startLine":1
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":env_file,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":project_metadata,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":excluded_source,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":case_variant_git_source,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":case_variant_target_source,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+                json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":module_source,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+            ] {
+                assert!(
+                    issue_native_command(&json!({
+                        "operation":"scope.command.open",
+                        "scopeId":scope.id,
+                        "callId":call_id,
+                        "command":"read_text_file_for_agent",
+                        "payload":invalid
+                    }))
+                    .is_err(),
+                    "accepted invalid ECode read: {invalid}"
+                );
+            }
+
+            let legacy_read = authorize_native(
+                &scope,
+                call_id,
+                "read_text_file_for_agent",
+                &json!({
+                    "agentPermission":scope.permission(call_id),
+                    "filePath":legacy_source,
+                    "maxChars":240_000,
+                    "startChar":0
+                }),
+            );
+            check_invoke("read_text_file_for_agent", &legacy_read).unwrap();
+
+            assert!(issue_native_command(&json!({
+                "operation":"scope.command.open",
+                "scopeId":scope.id,
+                "callId":call_id,
+                "command":"summarize_ecode_project_for_agent",
+                "payload":json!({
+                    "agentPermission":scope.permission(call_id),
+                    "ecodeDir":project,
+                    "includeModules":true,
+                    "maxFiles":0
+                })
+            }))
+            .is_err());
+        }
+
+        scope.call(
+            "module-analysis",
+            "analyze_ecode_project",
+            json!({
+                "ecode_dir":project,
+                "include_modules":true,
+                "max_files":null
+            }),
+            true,
+            false,
+            json!([{"path":project,"write":false}]),
+        );
+        let module_summary = authorize_native(
+            &scope,
+            "module-analysis",
+            "summarize_ecode_project_for_agent",
+            &json!({
+                "agentPermission":scope.permission("module-analysis"),
+                "ecodeDir":project,
+                "includeModules":true,
+                "maxFiles":0
+            }),
+        );
+        check_invoke("summarize_ecode_project_for_agent", &module_summary).unwrap();
+        let module_read = authorize_native(
+            &scope,
+            "module-analysis",
+            "read_text_file_for_agent",
+            &json!({
+                "agentPermission":scope.permission("module-analysis"),
+                "filePath":module_source,
+                "maxChars":240_000,
+                "startChar":0
+            }),
+        );
+        check_invoke("read_text_file_for_agent", &module_read).unwrap();
+
+        scope.call(
+            "start",
+            "start_project_closed_loop",
+            json!({
+                "ecode_dir":project,
+                "include_modules":false,
+                "max_files":500
+            }),
+            false,
+            true,
+            json!([{"path":project,"write":true}]),
+        );
+        for max_files in [500, 0] {
+            let summary = authorize_native(
+                &scope,
+                "start",
+                "summarize_ecode_project_for_agent",
+                &json!({
+                    "agentPermission":scope.permission("start"),
+                    "ecodeDir":project,
+                    "includeModules":false,
+                    "maxFiles":max_files
+                }),
+            );
+            check_invoke("summarize_ecode_project_for_agent", &summary).unwrap();
+        }
+        let nested_analysis_read = authorize_native(
+            &scope,
+            "start",
+            "read_text_file_for_agent",
+            &json!({
+                "agentPermission":scope.permission("start"),
+                "filePath":source,
+                "maxChars":240_000,
+                "startChar":0
+            }),
+        );
+        check_invoke("read_text_file_for_agent", &nested_analysis_read).unwrap();
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"start",
+            "command":"read_text_file_for_agent",
+            "payload":json!({
+                "agentPermission":scope.permission("start"),
+                "filePath":sibling,
+                "maxChars":240_000,
+                "startChar":0
+            })
+        }))
+        .is_err());
+
+        let workflow_state = project
+            .join(".eagent")
+            .join("closed-loop")
+            .join("workflow-1.state.json");
+        std::fs::create_dir_all(workflow_state.parent().unwrap()).unwrap();
+        std::fs::write(&workflow_state, "{}").unwrap();
+        scope.call(
+            "finish",
+            "finish_project_closed_loop",
+            json!({
+                "ecode_dir":project,
+                "workflow_id":"workflow-1",
+                "workflow_state_path":workflow_state
+            }),
+            false,
+            true,
+            json!([{"path":project,"write":true}]),
+        );
+        let state_read = authorize_native(
+            &scope,
+            "finish",
+            "read_text_file_for_agent",
+            &json!({
+                "agentPermission":scope.permission("finish"),
+                "filePath":workflow_state,
+                "maxChars":8_000_000
+            }),
+        );
+        check_invoke("read_text_file_for_agent", &state_read).unwrap();
+        let hash_read = authorize_native(
+            &scope,
+            "finish",
+            "read_text_file_for_agent",
+            &json!({
+                "agentPermission":scope.permission("finish"),
+                "filePath":source,
+                "maxChars":1
+            }),
+        );
+        check_invoke("read_text_file_for_agent", &hash_read).unwrap();
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"finish",
+            "command":"read_text_file_for_agent",
+            "payload":json!({
+                "agentPermission":scope.permission("finish"),
+                "filePath":sibling,
+                "maxChars":1
+            })
+        }))
+        .is_err());
+
+        scope.call(
+            "restore",
+            "restore_project_snapshot",
+            json!({
+                "ecode_dir":project,
+                "workflow_id":"workflow-1",
+                "workflow_state_path":workflow_state
+            }),
+            false,
+            true,
+            json!([{"path":project,"write":true}]),
+        );
+        let restore_state_read = authorize_native(
+            &scope,
+            "restore",
+            "read_text_file_for_agent",
+            &json!({
+                "agentPermission":scope.permission("restore"),
+                "filePath":workflow_state,
+                "maxChars":8_000_000
+            }),
+        );
+        check_invoke("read_text_file_for_agent", &restore_state_read).unwrap();
+    }
+
+    #[test]
+    fn native_snapshot_read_permits_match_the_compound_tool_identity() {
+        let scope = ToolScope::new("danger-full-access");
+        let workflow_dir = scope.root.join(".eagent").join("closed-loop");
+        std::fs::create_dir_all(&workflow_dir).unwrap();
+        let snapshot = workflow_dir.join("workflow-1.snapshot.json");
+        let state_path = workflow_dir.join("workflow-1.state.json");
+        let request = json!({
+            "projectDir":scope.root,
+            "snapshotPath":snapshot,
+            "workflowId":"workflow-1"
+        });
+
+        scope.call(
+            "start",
+            "start_project_closed_loop",
+            json!({"ecode_dir":scope.root,"goal":"inspect project"}),
+            false,
+            true,
+            json!([{"path":scope.root,"write":true}]),
+        );
+        let read = authorize_native(
+            &scope,
+            "start",
+            "read_project_snapshot",
+            &json!({"agentPermission":scope.permission("start"),"request":request}),
+        );
+        check_invoke("read_project_snapshot", &read).unwrap();
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"start",
+            "command":"diff_project_snapshot",
+            "payload":json!({"request":request})
+        }))
+        .is_err());
+
+        scope.call(
+            "finish",
+            "finish_project_closed_loop",
+            json!({
+                "ecode_dir":scope.root,
+                "snapshot_path":snapshot,
+                "workflow_id":"workflow-1"
+            }),
+            false,
+            true,
+            json!([{"path":scope.root,"write":true}]),
+        );
+        let diff = authorize_native(
+            &scope,
+            "finish",
+            "diff_project_snapshot",
+            &json!({"agentPermission":scope.permission("finish"),"request":request}),
+        );
+        check_invoke("diff_project_snapshot", &diff).unwrap();
+
+        scope.call(
+            "finish-state",
+            "finish_project_closed_loop",
+            json!({"workflow_state_path":state_path}),
+            false,
+            true,
+            json!([{"path":state_path,"write":false}]),
+        );
+        let state_diff = authorize_native(
+            &scope,
+            "finish-state",
+            "diff_project_snapshot",
+            &json!({
+                "agentPermission":scope.permission("finish-state"),
+                "request":request
+            }),
+        );
+        check_invoke("diff_project_snapshot", &state_diff).unwrap();
     }
 
     #[test]
@@ -1128,14 +2877,19 @@ mod tests {
             false,
             json!([{"path":path,"write":true}]),
         );
-        let payload = json!({
-            "agentPermission":scope.permission("patch"),
-            "filePath":path,
-            "search":"before",
-            "replace":"after",
-            "expectedHash":"a".repeat(64),
-            "encoding":"utf-8"
-        });
+        let payload = authorize_native(
+            &scope,
+            "patch",
+            "apply_text_patch_for_agent",
+            &json!({
+                "agentPermission":scope.permission("patch"),
+                "filePath":path,
+                "search":"before",
+                "replace":"after",
+                "expectedHash":"a".repeat(64),
+                "encoding":"utf-8"
+            }),
+        );
         check_invoke("apply_text_patch_for_agent", &payload).unwrap();
         assert!(check_invoke("write_text_file", &payload).is_err());
         for (key, value) in [
@@ -1147,7 +2901,10 @@ mod tests {
         ] {
             let mut changed = payload.clone();
             changed[key] = value;
-            assert!(check_invoke("apply_text_patch_for_agent", &changed).is_err(), "{key}");
+            assert!(
+                check_invoke("apply_text_patch_for_agent", &changed).is_err(),
+                "{key}"
+            );
         }
         let mut extra = payload.clone();
         extra["unexpected"] = json!(true);
@@ -1155,9 +2912,240 @@ mod tests {
     }
 
     #[test]
+    fn native_build_permissions_bind_explicit_executor_arguments() {
+        let scope = ToolScope::new("danger-full-access");
+        let ecode_dir = scope.root.join("project");
+        let source_output_path = scope.root.join("output.e");
+        let exe_output_path = scope.root.join("output.exe");
+        let module_path = scope.root.join("module.ec");
+        let args = json!({
+            "ecode_dir":ecode_dir,
+            "source_output_path":source_output_path,
+            "exe_output_path":exe_output_path,
+            "static_link":false,
+            "module_paths":[module_path]
+        });
+        scope.call(
+            "build",
+            "build_ecode_project",
+            args.clone(),
+            false,
+            true,
+            json!([]),
+        );
+        let permission = scope.permission("build");
+        let generate = authorize_native(
+            &scope,
+            "build",
+            "generate_efile_from_ecode",
+            &json!({
+                "agentPermission":permission,
+                "ecodeDir":ecode_dir,
+                "outputPath":source_output_path
+            }),
+        );
+        check_invoke("generate_efile_from_ecode", &generate).unwrap();
+        let mut changed_generate = generate.clone();
+        changed_generate["outputPath"] = json!(scope.root.join("other.e"));
+        assert!(check_invoke("generate_efile_from_ecode", &changed_generate).is_err());
+
+        let compile = authorize_native(
+            &scope,
+            "build",
+            "compile_efile",
+            &json!({
+                "agentPermission":permission,
+                "sourcePath":scope.root.join("generated.e"),
+                "outputPath":exe_output_path,
+                "staticLink":false,
+                "modulePaths":[module_path]
+            }),
+        );
+        check_invoke("compile_efile", &compile).unwrap();
+        let mut changed_compile = compile.clone();
+        changed_compile["outputPath"] = json!(scope.root.join("other.exe"));
+        assert!(check_invoke("compile_efile", &changed_compile).is_err());
+        let mut changed_options = compile;
+        changed_options["staticLink"] = json!(true);
+        assert!(check_invoke("compile_efile", &changed_options).is_err());
+    }
+
+    #[test]
+    fn closed_loop_state_and_report_writes_match_the_workflow_identity() {
+        let scope = ToolScope::new("danger-full-access");
+        let project = scope.root.join("project");
+        let workflow_id = "cl_20261213010203_ab12cd34";
+        let workflow_dir = project.join(".eagent").join("closed-loop");
+        std::fs::create_dir_all(&workflow_dir).unwrap();
+        let snapshot_path = workflow_dir.join(format!("{workflow_id}.snapshot.json"));
+        let state_path = workflow_dir.join(format!("{workflow_id}.state.json"));
+        let report_path = workflow_dir.join(format!("{workflow_id}.build-report.json"));
+        let state = json!({
+            "workflowId":workflow_id,
+            "ecodeDir":project,
+            "snapshotPath":snapshot_path,
+            "statePath":state_path
+        });
+        let report = json!({
+            "workflowId":workflow_id,
+            "ecodeDir":project,
+            "snapshotPath":snapshot_path,
+            "changedFiles":[],
+            "build":null
+        });
+        let start_call = Call {
+            revision: 1,
+            read_only: false,
+            unconfined: true,
+            approved: true,
+            tool: "start_project_closed_loop".into(),
+            arguments: json!({"workflow_id":workflow_id}),
+            paths: Vec::new(),
+            ecode_read_roots: vec![canonical(&project).unwrap()],
+            native_commands: HashMap::new(),
+        };
+        let state_payload = json!({"filePath":state_path,"content":state.to_string()});
+        assert!(workflow_state_write_path_matches(
+            &start_call,
+            &state_payload,
+            &["state.json"]
+        ));
+
+        let mut unrelated_state_path = state_payload.clone();
+        unrelated_state_path["filePath"] = json!(workflow_dir.join("other.state.json"));
+        assert!(!workflow_state_write_path_matches(
+            &start_call,
+            &unrelated_state_path,
+            &["state.json"]
+        ));
+        let mut forged_state_identity = state_payload.clone();
+        let forged_state = json!({
+            "workflowId":workflow_id,
+            "ecodeDir":project,
+            "snapshotPath":snapshot_path,
+            "statePath":workflow_dir.join("other.state.json")
+        });
+        forged_state_identity["content"] = json!(forged_state.to_string());
+        assert!(!workflow_state_write_path_matches(
+            &start_call,
+            &forged_state_identity,
+            &["state.json"]
+        ));
+
+        let finish_call = Call {
+            tool: "finish_project_closed_loop".into(),
+            arguments: json!({"workflow_state_path":state_path}),
+            ..start_call
+        };
+        let report_payload = json!({"filePath":report_path,"content":report.to_string()});
+        assert!(workflow_state_write_path_matches(
+            &finish_call,
+            &report_payload,
+            &["state.json", "build-report.json"]
+        ));
+        let mut report_to_other_project = report_payload.clone();
+        report_to_other_project["filePath"] = json!(scope.root.join("other.build-report.json"));
+        assert!(!workflow_state_write_path_matches(
+            &finish_call,
+            &report_to_other_project,
+            &["state.json", "build-report.json"]
+        ));
+        let mut mismatched_workflow = report_payload;
+        let other_report = json!({
+            "workflowId":"other-workflow",
+            "ecodeDir":project,
+            "snapshotPath":snapshot_path
+        });
+        mismatched_workflow["content"] = json!(other_report.to_string());
+        assert!(!workflow_state_write_path_matches(
+            &finish_call,
+            &mismatched_workflow,
+            &["state.json", "build-report.json"]
+        ));
+    }
+
+    #[test]
+    fn native_default_output_and_restore_hashes_are_bound() {
+        let scope = ToolScope::new("danger-full-access");
+        let ecode_dir = scope.root.join("project");
+        scope.call(
+            "generate",
+            "generate_efile_from_ecode",
+            json!({"ecode_dir":ecode_dir}),
+            false,
+            true,
+            json!([]),
+        );
+        let default_output = authorize_native(
+            &scope,
+            "generate",
+            "generate_efile_from_ecode",
+            &json!({
+                "agentPermission":scope.permission("generate"),
+                "ecodeDir":ecode_dir,
+                "outputPath":""
+            }),
+        );
+        check_invoke("generate_efile_from_ecode", &default_output).unwrap();
+        let mut changed_output = default_output.clone();
+        changed_output["outputPath"] = json!(scope.root.join("unexpected.e"));
+        assert!(check_invoke("generate_efile_from_ecode", &changed_output).is_err());
+
+        let args = json!({
+            "ecode_dir":ecode_dir,
+            "snapshot_path":ecode_dir.join(".eagent/closed-loop/workflow-1.snapshot.json"),
+            "workflow_id":"workflow-1",
+            "expected_current_hashes":[{"relative_path":"src/main.txt","current_hash":"missing"}],
+            "allow_create_deleted":true
+        });
+        scope.call(
+            "restore",
+            "restore_project_snapshot",
+            args,
+            false,
+            true,
+            json!([]),
+        );
+        let restore = authorize_native(
+            &scope,
+            "restore",
+            "restore_project_snapshot",
+            &json!({
+                "agentPermission":scope.permission("restore"),
+                "request":{
+                    "projectDir":ecode_dir,
+                    "snapshotPath":ecode_dir.join(".eagent/closed-loop/workflow-1.snapshot.json"),
+                    "workflowId":"workflow-1",
+                    "expectedCurrentHashes":[{"relativePath":"src/main.txt","currentHash":null}],
+                    "allowCreateDeleted":true
+                }
+            }),
+        );
+        check_invoke("restore_project_snapshot", &restore).unwrap();
+        let mut changed_restore = restore.clone();
+        changed_restore["request"]["expectedCurrentHashes"][0]["currentHash"] =
+            json!("different-hash");
+        assert!(check_invoke("restore_project_snapshot", &changed_restore).is_err());
+    }
+
+    #[test]
     fn main_webview_native_commands_without_agent_permission_remain_compatible() {
-        check_invoke("write_text_file", &json!({"filePath":"C:/ui.txt","content":"ui"}))
-            .unwrap();
+        check_invoke(
+            "read_text_file_for_agent",
+            &json!({"filePath":"C:/ui.txt","maxChars":1}),
+        )
+        .unwrap();
+        check_invoke(
+            "list_workspace_directory",
+            &json!({"root":"C:/workspace","directory":null,"offset":0}),
+        )
+        .unwrap();
+        check_invoke("scan_easy_language_env", &json!({})).unwrap();
+        check_invoke(
+            "write_text_file",
+            &json!({"filePath":"C:/ui.txt","content":"ui"}),
+        )
+        .unwrap();
         check_invoke("compile_efile", &json!({})).unwrap();
         assert!(check_invoke("agent_terminal_open", &json!({})).is_err());
         assert!(check_invoke("read_window_controls_for_agent", &json!({})).is_err());

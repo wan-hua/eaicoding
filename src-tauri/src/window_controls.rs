@@ -1,4 +1,4 @@
-use crate::local_files::{atomic_write_bytes_checked, FILE_WRITE_LOCK};
+use crate::local_files::{atomic_write_bytes_checked_with_limit, FILE_WRITE_LOCK};
 use crate::window_xml::{self, Operation, Selector};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -83,13 +83,20 @@ fn edit_window_with_hook(
     let after_hash = hash(&outcome.bytes);
     let changed = source != outcome.bytes;
     if changed && !dry_run {
-        atomic_write_bytes_checked(&path, &outcome.bytes, Some(&before_hash), || {
-            before_commit()?;
-            if window_path(file_path)? != path {
-                return Err("conflict: 窗口文件路径已变化".into());
-            }
-            Ok(())
-        })?;
+        atomic_write_bytes_checked_with_limit(
+            &path,
+            &outcome.bytes,
+            Some(&before_hash),
+            MAX_WINDOW_BYTES,
+            "window_xml_size_limit",
+            || {
+                before_commit()?;
+                if window_path(file_path)? != path {
+                    return Err("conflict: 窗口文件路径已变化".into());
+                }
+                Ok(())
+            },
+        )?;
     }
     let label = path.to_string_lossy().into_owned();
     let file_change = (changed && !dry_run).then(|| {

@@ -89,8 +89,14 @@ async function readAll(target, scope, reference, maxChars = 4096) {
 }
 
 try {
-  const modulePath = process.env.EAICODING_PLAYWRIGHT_MODULE || 'D:/Programs/nodejs/node_cache/_npx/411d535eabdf86de/node_modules/playwright/index.mjs';
-  const { chromium } = await import(modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href);
+  const modulePath = process.env.EAICODING_PLAYWRIGHT_MODULE;
+  let playwright;
+  try {
+    playwright = await import(modulePath ? (modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : 'playwright');
+  } catch (cause) {
+    throw new Error('Playwright is required for this browser test. Install it in the project or set EAICODING_PLAYWRIGHT_MODULE to its absolute entry path.', { cause });
+  }
+  const { chromium } = playwright;
   const bundle = await build({
     absWorkingDir: root, bundle: true, platform: 'browser', format: 'iife', write: false, logLevel: 'silent',
     alias: { '@': path.join(root, 'src') },

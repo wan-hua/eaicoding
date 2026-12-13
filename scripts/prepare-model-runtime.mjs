@@ -6,7 +6,10 @@ import { catalog } from '../runtime/model-runtime.mjs';
 const destination = 'src-tauri/target/model-runtime';
 await mkdir(destination, { recursive: true });
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Windows x64 打包需要同架构的 Node.js。');
-if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('模型认证运行时需要 Node.js 22.19 或更新版本。');
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 19)) {
+  throw new Error('模型认证运行时需要 Node.js 22.19 或更新版本。');
+}
 const result = await build({ entryPoints: ['runtime/host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/host.cjs', metafile: true, logLevel: 'warning' });
 const agentResult = await build({ entryPoints: ['runtime/agent-host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/agent-host.cjs', metafile: true, logLevel: 'warning' });
 await copyFile(process.execPath, destination + '/node.exe');

@@ -42,6 +42,31 @@ try {
     ],
   });
   const api = await import(pathToFileURL(path.join(temp, "test.mjs")).href);
+  const { operate: operateModelRuntime } = await import(pathToFileURL(path.join(root, "runtime/model-runtime.mjs")).href);
+  const originalFetch = globalThis.fetch;
+  const radiusRequests = [];
+  globalThis.fetch = async (input, init) => {
+    radiusRequests.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
+    return new Response(JSON.stringify({
+      baseUrl: "https://radius-api.fixture/v1",
+      models: [{ id: "fixture-model", name: "Fixture model", reasoning: false, input: ["text"], cost: { input: 0, output: 0 }, contextWindow: 32000, maxTokens: 4000 }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const discovered = await operateModelRuntime({
+      operation: "discover",
+      provider: "radius",
+      baseUrl: "https://custom-radius.fixture",
+      credential: { type: "api_key", key: "fixture-radius-key" },
+    }, { signal: new AbortController().signal, persist: async () => {}, emit: () => {}, prompt: async () => null });
+    assert.equal(radiusRequests.length, 1);
+    assert.equal(radiusRequests[0].url, "https://custom-radius.fixture/v1/config");
+    assert.equal(radiusRequests[0].authorization, "Bearer fixture-radius-key");
+    assert.equal(discovered[0].id, "fixture-model");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  console.log("PASS Radius model discovery uses the configured gateway and credential");
   const config = {
     provider: "fixture",
     profileId: "fixture-route",
