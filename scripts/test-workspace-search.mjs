@@ -110,6 +110,43 @@ await test('long-line pagination advances exactly once across lines and files', 
   assert.equal(result.values[0].path, slash(path.join(root, 'a.txt')));
 }));
 
+await test('partial-file cursors reuse bounded decoded text and release it when complete', () => fixture(async ({ put, engine, context }) => {
+  const source = 'needle\n'.repeat(12);
+  await put('many.txt', source);
+  const search = engine({ maxLinesPerPage: 1 });
+  const readBounded = search.readBounded.bind(search); let reads = 0;
+  search.readBounded = (...args) => { reads++; return readBounded(...args); };
+  const result = await collect(search, { query: 'needle' }, context);
+  assert.equal(result.values.length, 12);
+  assert.equal(reads, 1, 'each partial-file cursor must reuse the bounded text buffer');
+  assert.equal(result.last.coverage.bytesRead, Buffer.byteLength(source));
+  assert.equal(search.retainedTextBytes, 0, 'completed searches release cached text');
+  const abandoned = await search.search({ scopeId: 'abandoned', query: 'needle' }, context);
+  assert(abandoned.nextCursor);
+  assert(search.retainedTextBytes > 0);
+  search.clearScope('abandoned');
+  assert.equal(search.retainedTextBytes, 0, 'closed scopes release cached text');
+}));
+
+await test('completed continuation validation is retained until traversal advances', () => fixture(async ({ put, engine, context }) => {
+  await put('one.txt', 'needle\nneedle');
+  const search = engine();
+  const first = await search.search({ scopeId: 'test', query: 'needle', maxMatches: 1 }, context);
+  const state = search.cursors.get(first.nextCursor);
+  assert(state);
+  state.validation = { index: state.stack.length, enumeration: null, complete: true };
+  const validation = await search.validateContinuation(
+    state,
+    { page: { directoryEntriesRead: 0 }, deadline: Date.now() + 1 },
+    async () => { throw new Error('completed validation must not reopen directories'); },
+    new AbortController().signal,
+    () => assert.fail('completed validation must not enumerate directory entries'),
+  );
+  assert.equal(validation, null);
+  assert.equal(state.validation.complete, true);
+  search.clearScope('test');
+}));
+
 await test('JSON output budgeting paginates without repeating a rejected next match', () => fixture(async ({ put, engine, context }) => {
   await put('many.txt', Array.from({ length: 80 }, (_, index) => '\"'.repeat(900) + 'needle ' + index + 'x'.repeat(900)).join('\n'));
   const result = await collect(engine(), { query: 'needle', maxMatches: 300, contextLines: 5 }, context);

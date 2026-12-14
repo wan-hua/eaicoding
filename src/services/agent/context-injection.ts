@@ -1,5 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
-import { probeEasyLanguageEnv, type EasyLanguageEnvProbe } from "@/services/easy-language-env";
+import { invokeTask } from "@/services/tauri-task";
+import { bindPermissionSignal, withAgentPermission } from "@/services/permissions";
+import type { EasyLanguageEnvProbe } from "@/services/easy-language-env";
 import type { ChatMessage } from "@/types/llm";
 
 // ---------------------------------------------------------------------------
@@ -13,21 +14,17 @@ import type { ChatMessage } from "@/types/llm";
 // ---------------------------------------------------------------------------
 
 const PROJECT_CHAIN_MAX_BYTES = 16_384;
-const MAX_SOURCE_CHARS = 200_000;
 export const AGENT_CONTEXT_MESSAGE_ID = "agent_context";
 
-interface InstructionFileInfo {
-  path: string;
-  display_path: string;
-  bytes: number;
-}
-
-interface WorkspaceInstructionsInfo {
-  project_root: string;
-  workspace_root: string;
-  files: InstructionFileInfo[];
+interface PreparedWorkspaceInstructions {
+  files: InstructionSource[];
   oversized: string[];
   notes: string[];
+}
+
+interface PreparedAgentContext {
+  instructions: PreparedWorkspaceInstructions;
+  probe: EasyLanguageEnvProbe | null;
 }
 
 interface InstructionSource {
@@ -37,6 +34,8 @@ interface InstructionSource {
 
 export interface AgentContextInput {
   workspaceRoot?: string;
+  scopeId?: string;
+  signal?: AbortSignal;
   generateDir?: string;
   compileDir?: string;
   /** Greetings and thanks skip context injection to stay a single cheap turn. */
@@ -162,39 +161,58 @@ export function renderEasyLanguageEnvironment(
   return lines.join("\n");
 }
 
-async function readInstruction(file: InstructionFileInfo): Promise<InstructionSource | null> {
-  try {
-    const result = await invoke<{ content: string }>("read_text_file_for_agent", {
-      filePath: file.path,
-      maxChars: MAX_SOURCE_CHARS,
-    });
-    return { display: file.display_path, content: result.content.replace(/\r\n/g, "\n") };
-  } catch {
-    return null;
-  }
-}
+async function loadPreparedAgentContext(input: AgentContextInput): Promise<PreparedAgentContext | null> {
+  const workspaceRoot = input.workspaceRoot?.trim();
+  const scopeId = input.scopeId?.trim();
+  const signal = input.signal;
+  // Agent context reads must always run under the current native call permit.
+  // A session without a workspace has no scope to bind, so omit this optional
+  // preload and let the model request environment details through a scoped tool.
+  if (!workspaceRoot || !scopeId || !signal) return null;
 
-export async function collectWorkspaceInstructions(workspaceRoot: string): Promise<string | null> {
+  const callId = crypto.randomUUID();
+  let callOpened = false;
+  const unbindPermission = bindPermissionSignal(signal, { scopeId, callId });
   try {
-    const info = await invoke<WorkspaceInstructionsInfo>("collect_workspace_instructions", { workspaceRoot });
-    if (info.files.length === 0) return null;
-    const sources = (await Promise.all(info.files.map(readInstruction))).filter((file): file is InstructionSource => file !== null);
-    return renderWorkspaceInstructions(sources);
-  } catch {
-    // A missing or unreadable workspace must not break the run.
+    await invokeTask("agent_runtime_request", {
+      input: {
+        operation: "scope.call.open",
+        scopeId,
+        callId,
+        toolName: "prepare_agent_context",
+        arguments: { workspace_root: workspaceRoot },
+        readOnly: true,
+        unconfined: false,
+        paths: [],
+      },
+    }, signal);
+    callOpened = true;
+    return await invokeTask<PreparedAgentContext>(
+      "prepare_agent_context",
+      withAgentPermission({ workspaceRoot }, signal),
+      signal,
+    );
+  } catch (error) {
+    if (signal.aborted) throw error;
     return null;
+  } finally {
+    unbindPermission();
+    if (callOpened) {
+      await invokeTask("agent_runtime_request", {
+        input: { operation: "scope.call.close", scopeId, callId },
+      }).catch(() => {});
+    }
   }
 }
 
 /** Build the injected context message for one request; null when there is nothing to say. */
 export async function buildAgentContextMessage(input: AgentContextInput): Promise<ChatMessage | null> {
   if (input.socialTurn) return null;
-  const [instructions, probe] = await Promise.all([
-    input.workspaceRoot ? collectWorkspaceInstructions(input.workspaceRoot) : Promise.resolve(null),
-    probeEasyLanguageEnv().catch(() => null),
-  ]);
+  const prepared = await loadPreparedAgentContext(input);
+  if (!prepared) return null;
+  const instructions = renderWorkspaceInstructions(prepared.instructions.files);
   const sections = [
-    probe ? renderEasyLanguageEnvironment(probe, { generateDir: input.generateDir, compileDir: input.compileDir }) : "",
+    prepared.probe ? renderEasyLanguageEnvironment(prepared.probe, { generateDir: input.generateDir, compileDir: input.compileDir }) : "",
     instructions,
   ].filter((section): section is string => Boolean(section));
   if (sections.length === 0) return null;

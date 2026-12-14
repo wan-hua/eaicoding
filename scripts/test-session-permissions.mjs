@@ -9,7 +9,7 @@ import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { AgentRuntime, canonical } from '../runtime/agent-runtime.mjs';
+import { AgentRuntime, canonical, within } from '../runtime/agent-runtime.mjs';
 
 const project = process.cwd();
 await mkdir(path.join(project, '.tmp'), { recursive: true });
@@ -17,9 +17,9 @@ const temp = await mkdtemp(path.join(project, '.tmp/session-permissions-'));
 const workspace = path.join(temp, 'workspace'), outside = path.join(temp, 'outside');
 await mkdir(workspace); await mkdir(outside);
 const runtime = new AgentRuntime();
-const config = { skillDirectories: [], disabledSkills: [], additionalRoots: [outside], commandsEnabled: true, allowedExecutables: [process.execPath], mcpServers: [], idleTimeoutSeconds: 120 };
+const config = { skillDirectories: [], disabledSkills: [], commandsEnabled: true, allowedExecutables: [process.execPath], mcpServers: [], idleTimeoutSeconds: 120 };
 const operate = input => runtime.operate(input, config);
-const open = (scopeId, permissionMode) => operate({ operation: 'scope.open', scopeId, workspaceRoot: workspace, outputRoots: [outside], readOnly: false, permissionMode });
+const open = (scopeId, permissionMode) => operate({ operation: 'scope.open', scopeId, workspaceRoot: workspace, readOnly: false, permissionMode });
 let server, transport, web;
 try {
   await open('read', 'read-only'); await open('workspace', 'workspace-write'); await open('full', 'danger-full-access');
@@ -30,7 +30,7 @@ try {
   await symlink(outside, path.join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(operate({ operation: 'scope.check', scopeId: 'workspace', paths: [{ path: path.join(workspace, 'escape', 'new.txt'), write: true }] }), /超出工作区/);
   await assert.rejects(operate({ operation: 'scope.check', scopeId: 'workspace', paths: [{ path: path.join(workspace, '..', 'outside', 'new.txt'), write: true }] }), /超出工作区/);
-  console.log('PASS real paths: read access, new descendants, extra roots, traversal and junction escape');
+  console.log('PASS real paths: all modes read external paths, write boundaries, traversal and junction escape');
 
   const sentinel = path.join(outside, 'command.txt');
   const command = { operation: 'command.run', executable: process.execPath, args: ['-e', 'require("node:fs").writeFileSync(process.argv[1],"command-ok")', sentinel], cwd: workspace };
@@ -103,7 +103,7 @@ try {
       if (input.operation === 'scope.close' && scenario === 'cleanup-failure') throw new Error('cleanup transport reply lost');
       return result;
     }, { shouldMockEvents: true });
-    const preparing = api.prepareExtensions({ scopeId, workspaceRoot: workspace, readRoots: [], outputRoots: [], readOnly: false, permissionMode: 'workspace-write', sessionId: prepareSession }, abort.signal);
+    const preparing = api.prepareExtensions({ scopeId, workspaceRoot: workspace, readOnly: false, permissionMode: 'workspace-write', sessionId: prepareSession }, abort.signal);
     if (scenario === 'success') {
       const prepared = await preparing; assert(prepared.tools.read_skill_resource); assert(runtime.scopes.has(scopeId));
       await api.extensionRequest({ operation: 'scope.close', scopeId });
@@ -167,6 +167,17 @@ try {
       }
       nativeWrites++; await writeFile(target, args.content); return { path: target, bytes: Buffer.byteLength(args.content) };
     }
+    if (command === 'parse_efile') {
+      assertNativeReadPermit(args, command);
+      return { success: true, output: '解析到的易语言源码', summary: { subprogram_count: 1 }, output_path: path.join(temp, 'parsed.txt'), input_sha256: 'a'.repeat(64), output_sha256: 'b'.repeat(64) };
+    }
+    if (command === 'list_workspace_directory') {
+      assertNativeReadPermit(args, command);
+      assert.equal(args.allowOutside, true);
+      const target = await canonical(args.directory ?? args.root);
+      if (!args.allowOutside && !within(target, await canonical(args.root))) throw new Error('此目录不在当前工作区内');
+      return { root: args.root, directory: target, entries: [{ name: 'fixture.ec', path: path.join(target, 'fixture.ec'), directory: false }], next_offset: null };
+    }
     if (command === 'read_text_file_for_agent') {
       if (args.agentPermission) assertNativeReadPermit(args, command);
       try {
@@ -203,6 +214,8 @@ try {
   let mode = 'workspace-write';
   const ctx = { sessionId: null, userInput: 'fixture', allowDialog: false, workspaceRoot: workspace, scopeId: 'workspace', resolvePermissionMode: () => mode, requestPermissionApproval: async () => { approvals++; return false; } };
   const insideFile = path.join(workspace, 'inside.txt'), outsideFile = path.join(outside, 'registry.txt');
+  const outsideEFile = path.join(outside, 'module.ec');
+  await writeFile(outsideEFile, 'binary fixture');
   const ecodeDir = path.join(workspace, 'ecode-project'), ecodeSource = path.join(ecodeDir, 'src', 'main.txt');
   await mkdir(path.dirname(ecodeSource), { recursive: true });
   await writeFile(ecodeSource, '子程序 入口');
@@ -244,10 +257,30 @@ try {
   assert.equal((await api.executeTool('save_text_file', 'downgrade-wait', { path: outsideFile, content: 'unsafe' }, ctx)).ok, false);
   assert.equal(await readFile(outsideFile, 'utf8'), 'again');
   const count = nativeWrites;
-  for (const name of ['save_text_file', 'parse_efile', 'export_efile_to_ecode', 'compile_efile', 'generate_efile_from_code', 'closed_loop_build']) assert.equal((await api.executeTool(name, name, {}, ctx)).ok, false);
+  for (const name of ['save_text_file', 'export_efile_to_ecode', 'compile_efile', 'generate_efile_from_code', 'closed_loop_build']) assert.equal((await api.executeTool(name, name, {}, ctx)).ok, false);
   assert.equal(nativeWrites, count);
   assert.equal((await api.executeTool('read_file', 'read-outside', { file_path: outsideFile }, ctx)).ok, true);
+  const parsePermitCount = nativePermitRequests.size;
+  const parsed = await api.executeTool('parse_efile', 'parse-readonly', { target_path: outsideEFile }, ctx);
+  assert.equal(api.isReadOnlyTool('parse_efile'), true);
+  assert.equal(parsed.ok, true, parsed.error);
+  assert.equal(parsed.content.output, '解析到的易语言源码');
+  assert([...nativePermitRequests.values()].slice(parsePermitCount).some(call => call.command === 'parse_efile' && call.payload.filePath === outsideEFile));
+  const readOnlyBrowsePermitCount = nativePermitRequests.size;
+  const readOnlyBrowse = await api.executeTool('list_workspace_files', 'outside-browse-read-only', { directory: outside }, ctx);
+  assert.equal(readOnlyBrowse.ok, true, readOnlyBrowse.error);
+  assert([...nativePermitRequests.values()].slice(readOnlyBrowsePermitCount).some(call => call.command === 'list_workspace_directory' && call.payload.directory === outside && call.payload.allowOutside === true));
+  mode = 'workspace-write';
+  const workspaceBrowsePermitCount = nativePermitRequests.size;
+  const workspaceBrowse = await api.executeTool('list_workspace_files', 'outside-browse-workspace-write', { directory: outside }, ctx);
+  assert.equal(workspaceBrowse.ok, true, workspaceBrowse.error);
+  assert([...nativePermitRequests.values()].slice(workspaceBrowsePermitCount).some(call => call.command === 'list_workspace_directory' && call.payload.directory === outside && call.payload.allowOutside === true));
   mode = 'danger-full-access';
+  const browsePermitCount = nativePermitRequests.size;
+  const browsed = await api.executeTool('list_workspace_files', 'outside-browse-full', { directory: outside }, ctx);
+  assert.equal(browsed.ok, true, browsed.error);
+  assert.equal(browsed.content.entries[0].name, 'fixture.ec');
+  assert([...nativePermitRequests.values()].slice(browsePermitCount).some(call => call.command === 'list_workspace_directory' && call.payload.directory === outside && call.payload.allowOutside === true));
   assert.equal((await api.executeTool('save_text_file', 'full', { path: outsideFile, content: 'full' }, ctx)).ok, true);
   assert.equal(await readFile(outsideFile, 'utf8'), 'full');
   mode = 'workspace-write';

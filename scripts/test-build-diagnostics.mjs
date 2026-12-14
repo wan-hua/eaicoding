@@ -107,7 +107,15 @@ function workflowFixture() {
       before_bytes: 40, after_bytes: Buffer.byteLength(changedText), before_text: changedText, after_text: changedText,
     }] };
     if (command === 'generate_efile_from_ecode') return { success: true, output_path: 'D:/fixture/generated.e', stdout: '', stderr: '' };
-    if (command === 'compile_efile') return { success: false, output_path: null, stdout: 'compile failed', stderr: diagnostic.raw, diagnostics: [diagnostic] };
+    if (command === 'compile_efile') return {
+      success: false,
+      source_path: args.sourcePath,
+      input_sha256: digest('workflow source'),
+      output_path: null,
+      stdout: 'compile failed',
+      stderr: diagnostic.raw,
+      diagnostics: [diagnostic],
+    };
     if (command === 'write_text_file') {
       const old = values.get(String(args.filePath).toLowerCase());
       assert.equal(args.expectedHash, old === undefined ? null : digest(old));
@@ -127,14 +135,37 @@ try {
   await bundleTools();
   await bundleWorkflow();
 
-  mockCompile({ success: false, output_path: null, stdout: 'failed', stderr: diagnostic.raw, diagnostics: [diagnostic] });
+  const sourceSha256 = digest('compiled source');
+  const outputSha256 = digest('compiled executable');
+  const directWarning = { ...diagnostic, severity: 'warning', message: 'warning', code: '20001' };
+  mockCompile({ success: true, source_path: 'D:/fixture/input.e', input_sha256: sourceSha256,
+    output_path: 'D:/fixture/input.exe', output_sha256: outputSha256, stdout: '', stderr: '', diagnostics: [directWarning] });
   const direct = await runTool('compile_efile', { target_path: 'D:/fixture/input.e' });
-  assert.deepEqual(direct.diagnostics, [diagnostic], 'compile_efile must preserve native diagnostics');
+  assert.equal(direct.source_path, 'D:/fixture/input.e');
+  assert.equal(direct.input_sha256, sourceSha256);
+  assert.equal(direct.output_sha256, outputSha256);
+  assert.deepEqual(direct.diagnostics, [directWarning], 'compile_efile must preserve native diagnostics');
 
-  mockCompile({ success: false, output_path: null, stdout: '', stderr: diagnostic.raw, diagnostics: [diagnostic] });
-  const project = await runTool('build_ecode_project', { ecode_dir: 'D:/fixture/project.ecode' });
-  assert.deepEqual(project.diagnostics, [diagnostic]);
-  assert.deepEqual(project.compiled.diagnostics, [diagnostic]);
+  const projectModule = 'D:/fixture/project.ecode/ecom/utility.ec';
+  const projectCalls = mockCompile({ success: true, source_path: 'D:/fixture/project.e', input_sha256: sourceSha256,
+    output_path: 'D:/fixture/project.exe', output_sha256: outputSha256, stdout: '', stderr: '', diagnostics: [] });
+  const project = await runTool('build_ecode_project', {
+    ecode_dir: 'D:/fixture/project.ecode', source_output_path: 'D:/fixture/project.e', module_paths: [projectModule],
+  });
+  assert.equal(project.source_path, 'D:/fixture/project.e');
+  assert.equal(project.output_path, 'D:/fixture/project.exe');
+  assert.deepEqual(project.compiled, {
+    success: true,
+    source_path: 'D:/fixture/project.e',
+    output_path: 'D:/fixture/project.exe',
+    input_sha256: sourceSha256,
+    output_sha256: outputSha256,
+    diagnostics: [],
+    stdout: '',
+    stderr: '',
+  });
+  assert.deepEqual(project.module_paths_used, [projectModule]);
+  assert.deepEqual(projectCalls.find(call => call.command === 'compile_efile').args.modulePaths, [projectModule]);
 
   mockCompile({ success: false, output_path: null, stdout: '', stderr: diagnostic.raw, diagnostics: [diagnostic] });
   const baseline = await runTool('build_original_efile_baseline', { target_path: 'D:/fixture/input.e' });
@@ -142,15 +173,24 @@ try {
   assert.deepEqual(baseline.compiled.diagnostics, [diagnostic]);
 
   let callCount = 0;
-  mockCompile((count) => {
+  const loopModule = 'D:/fixture/loop.ec';
+  const loopCalls = mockCompile((count, args) => {
     callCount = count;
     return count === 1
       ? { success: false, output_path: null, stdout: '', stderr: diagnostic.raw, diagnostics: [diagnostic] }
-      : { success: true, output_path: 'D:/fixture/generated.exe', stdout: '', stderr: '', diagnostics: [{ ...diagnostic, severity: 'warning', message: 'warning', code: '20001' }] };
+      : { success: true, source_path: args.sourcePath, input_sha256: sourceSha256,
+        output_path: 'D:/fixture/generated.exe', output_sha256: outputSha256, stdout: '', stderr: '',
+        diagnostics: [{ ...diagnostic, severity: 'warning', message: 'warning', code: '20001' }] };
   });
-  const retried = await runTool('closed_loop_build', { code: '.版本 2', max_attempts: 2 });
+  const retried = await runTool('closed_loop_build', { code: '.版本 2', max_attempts: 2, module_paths: [loopModule] });
   assert.equal(callCount, 2);
   assert.equal(retried.success, true);
+  assert.equal(retried.source_path, 'D:/generated.e');
+  assert.equal(retried.input_sha256, sourceSha256);
+  assert.equal(retried.output_sha256, outputSha256);
+  assert.deepEqual(retried.module_paths_used, [loopModule]);
+  assert.deepEqual(loopCalls.filter(call => call.command === 'compile_efile').map(call => call.args.modulePaths), [[loopModule], [loopModule]]);
+  assert.deepEqual(loopCalls.filter(call => call.command === 'generate_efile_from_code').map(call => call.args.modulePaths), [[loopModule], [loopModule]]);
   assert.equal(retried.diagnostics[0].severity, 'warning', 'success returns the final attempt diagnostics');
 
   mockCompile({ success: false, output_path: null, stdout: '', stderr: diagnostic.raw, diagnostics: [diagnostic] });
@@ -167,14 +207,17 @@ try {
   assert.equal(result.success, false);
   assert.deepEqual(result.build.diagnostics, [diagnostic]);
   assert.deepEqual(result.build.compiled.diagnostics, [diagnostic]);
+  assert.equal(result.build.compiled.source_path, 'D:/fixture/generated.e');
+  assert.equal(result.build.compiled.input_sha256, digest('workflow source'));
   assert.match(result.repair_instruction, /错误\(10031\)/);
   assert.match(result.repair_instruction, /42/);
   assert.match(result.repair_instruction, /compiler-reported coordinates/);
   const report = JSON.parse(fixture.values.get(result.build_report_path.toLowerCase()));
   assert.deepEqual(report.build.diagnostics, [diagnostic], 'build report retains structured diagnostics');
   assert.deepEqual(report.build.compiled.diagnostics, [diagnostic]);
+  assert.equal(report.build.compiled.input_sha256, digest('workflow source'));
 
-  console.log('PASS compile, project, baseline, retry, closed-loop report and repair diagnostics');
+  console.log('PASS compile, project, baseline, retry and closed-loop build provenance/diagnostics');
   console.log('PASS legacy native response without diagnostics');
 } finally {
   clearMocks();

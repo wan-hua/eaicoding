@@ -6,7 +6,7 @@
 
 ## 构建条件
 
-需要 Windows x64、Node.js 22.19 或更新版本、npm、Rust stable、Visual Studio C++ 桌面开发组件与 Windows SDK。使用完整 Node 安装，模型运行时打包会读取 Node 可执行文件同目录的 `LICENSE`。新克隆后先运行 `npm ci`，前端与模型运行时准备由现有 npm 生命周期脚本完成。
+需要 Windows x64、Node.js 22.19+、npm 11.21.3+、Rust stable、Visual Studio C++ 桌面开发组件与 Windows SDK。使用完整 Node 安装，模型运行时打包会读取 Node 可执行文件同目录的 `LICENSE`。新克隆后先运行 `npm ci`，前端与模型运行时准备由现有 npm 生命周期脚本完成。
 
 [Tauri 配置](../src-tauri/tauri.conf.json)在生产构建前执行安装器准备和前端构建，并将易语言工具、模型运行时及许可文件加入发布包。安装器准备需要 x86/x64 C++ 构建能力。e-packager 二进制已随源码供应，只有重建该工具时才需[e-packager 说明](e-packager.md#重建)列出的额外工具集。
 
@@ -40,6 +40,8 @@ New-Item -ItemType Directory -Force src-tauri/resources/eagent-tools/eroot
 - 对应的 `docs/releases/v<版本>.md`：改动、升级注意、附件用途和本次实际验证范围。
 
 版本号使用 `major.minor.patch`。[发布脚本](../scripts/package-release.mjs)校验 npm、Cargo 清单和 Tauri 配置版本；[便携打包脚本](../scripts/package-portable.mjs)另核对实际 PE 产品版本。脚本不能证明产物包含全部最新改动，复用构建前仍需确认对应源码。
+
+Tauri 构建前生成 `build-info.json`，记录版本、Git 提交、工作区是否有改动、源码变化指纹和构建时间。该文件随安装包与便携包提供，并在“关于”窗口显示提交、干净状态和指纹摘要。使用 `--skip-build` 时，打包脚本会比对构建记录与当前源码，发现源码变化就要求重建。
 
 ## 构建附件
 
@@ -77,10 +79,11 @@ release/v0.3.2/
   EAiCoding_0.3.2_x64-portable/
   e.zip
   RELEASE_NOTES.md
+  BUILD-INFO.json
   SHA256SUMS.txt
 ```
 
-安装包的原始输出位于 `src-tauri/target/release/bundle/nsis/`。便携目录包含 `EAiCoding.exe`、`eagent-tools/`、`model-runtime/`、第三方声明和许可目录；分发时保留完整结构。用户设置和会话位于本机用户目录，不随便携目录迁移。
+安装包的原始输出位于 `src-tauri/target/release/bundle/nsis/`。便携目录包含 `EAiCoding.exe`、`build-info.json`、`eagent-tools/`、`model-runtime/`、第三方声明和许可目录；分发时保留完整结构。用户设置和会话位于本机用户目录，不随便携目录迁移。
 
 ## 安装器定向检查
 

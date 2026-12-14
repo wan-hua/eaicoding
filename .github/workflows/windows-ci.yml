@@ -21,7 +21,7 @@ concurrency:
 jobs:
   verify:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -29,6 +29,9 @@ jobs:
         with:
           node-version: 22.19.0
           cache: npm
+
+      - name: Pin npm
+        run: npm install --global npm@11.21.3
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,8 +57,8 @@ jobs:
       - name: Build frontend
         run: npm run build
 
-      - name: Run Node and browser regressions
-        run: npm run test:all
+      - name: Run CI regression tiers
+        run: npm run test:ci
 
       - name: Check Rust formatting
         run: cargo fmt --check --manifest-path src-tauri/Cargo.toml

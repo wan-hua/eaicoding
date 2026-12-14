@@ -78,7 +78,10 @@ export interface ECodeBaselineBuildResult {
   compiled: {
     success: boolean;
     diagnostics?: EclDiagnostic[];
+    source_path?: string;
     output_path: string | null;
+    input_sha256?: string;
+    output_sha256?: string;
     stdout: string;
     stderr: string;
   } | null;
@@ -254,7 +257,10 @@ export interface ECodeProjectBuildResult {
   compiled: {
     success: boolean;
     diagnostics?: EclDiagnostic[];
+    source_path?: string;
     output_path: string | null;
+    input_sha256?: string;
+    output_sha256?: string;
     stdout: string;
     stderr: string;
   } | null;
@@ -2611,15 +2617,15 @@ export interface WriteTextResult {
 const listWorkspaceFiles: RegisteredTool = {
   definition: {
     name: "list_workspace_files",
-    description: "浏览当前会话工作区目录，每页最多200项。先浏览再读取源码；对子目录继续传返回的绝对路径 directory，续页传 next_offset。不要将二进制 .e/.ec 当作文本读取。",
+    description: "浏览当前会话工作区目录，每页最多200项。读取不受工作区写入范围限制，可将 directory 指向工作区外的绝对路径。先浏览再读取源码；对子目录继续传返回的绝对路径 directory，续页传 next_offset。不要将二进制 .e/.ec 当作文本读取。",
     parameters: { type: "object", properties: {
-      directory: { type: "string", description: "工作区内的目录绝对路径；省略则浏览工作区根目录。", nullable: true },
+      directory: { type: "string", description: "目录绝对路径；省略则浏览工作区根目录。", nullable: true },
       offset: { type: "integer", description: "分页偏移，首轮为0，续页使用 next_offset。", nullable: true },
     }, required: [] },
   },
   executor: async (args, ctx) => {
     if (!ctx.workspaceRoot) throw new Error("请先在会话顶部选择工作区文件夹");
-    return invokeTask("list_workspace_directory", { root: ctx.workspaceRoot, directory: readString(args, "directory"), offset: Math.max(0, Math.floor(typeof args.offset === "number" ? args.offset : 0)) }, ctx.signal);
+    return invokeTask("list_workspace_directory", { root: ctx.workspaceRoot, directory: readString(args, "directory"), offset: Math.max(0, Math.floor(typeof args.offset === "number" ? args.offset : 0)), allowOutside: true }, ctx.signal);
   },
 };
 
@@ -2930,10 +2936,11 @@ const updatePlan: RegisteredTool = {
 };
 
 const parseEFile: RegisteredTool = {
+  readOnly: true,
   definition: {
     name: "parse_efile",
     description:
-      "解析本地 .e 或 .ec 文件，返回反编译源码摘要（子程序列表、参数、局部变量、代码逻辑）、引用的支持库和模块列表。" +
+      "只读解析本地 .e 或 .ec 文件，不修改源工程。返回反编译源码摘要（子程序列表、参数、局部变量、代码逻辑）、引用的支持库和模块列表。" +
       "返回完整解析原文 output 和本次输出路径/哈希；大结果先完整归档再节选，用 read_tool_output 按 output_ref 回读中间原文。对于 .e 主程序可结合导出工程地图核对窗口、配置与依赖。" +
       "对于 .ec 模块：输出模块所有公开子程序的接口信息，但通常体量很大（一个模块可能有上千 API）。" +
       "【优先级提示】.ec 模块如果是用户已上传到「设置 → 模块库」的，应优先用 search_user_modules 按需查询而不是本工具——search 返回结构化匹配，token 占用低；只在 search 召回为空、需要遍历模块全部 .程序集 / 公开接口、或要看具体实现（私有子程序）时才调本工具。" +
@@ -3489,7 +3496,10 @@ const buildECodeProject: RegisteredTool = {
       },
       compiled: {
         success: compiled.success,
+        source_path: compiled.source_path ?? generated.output_path,
         output_path: compiled.output_path,
+        input_sha256: compiled.input_sha256,
+        output_sha256: compiled.output_sha256,
         diagnostics: compiled.diagnostics ?? [],
         stdout: trimOutput(compiled.stdout, 2000),
         stderr: trimOutput(compiled.stderr, 3500),
@@ -3628,7 +3638,10 @@ const buildOriginalEFileBaseline: RegisteredTool = {
       },
       compiled: {
         success: compiled.success,
+        source_path: compiled.source_path ?? generated.output_path,
         output_path: compiled.output_path,
+        input_sha256: compiled.input_sha256,
+        output_sha256: compiled.output_sha256,
         diagnostics: compiled.diagnostics ?? [],
         stdout: trimOutput(compiled.stdout, 2000),
         stderr: trimOutput(compiled.stderr, 3500),
@@ -3648,7 +3661,7 @@ const startProjectClosedLoop: RegisteredTool = {
     name: "start_project_closed_loop",
     description:
       "启动完整的易语言项目闭环工作流：.e 导出/或接管 ecode_dir → 项目地图 → 原始基线回编编译 → 静态分析 → 上下文包 → 回滚快照 → 工作流状态文件。 " +
-      "需要完整工作流时可选择本工具；也可按任务需要单独调用解析、导出、读取、地图、分析、基线和构建工具。若 baseline 不通过，根据工具日志判断缺失依赖或环境问题，不要盲改源码。",
+      "需要完整工作流时可选择本工具；也可按任务需要单独调用解析、导出、读取、地图、分析、基线和构建工具。若用户要求修复原有编译失败，可在确认要继续后设置 continue_on_baseline_failure=true；仅 ECL 编译失败且快照有效时允许继续，必须保留基线诊断并在修改后重新构建。",
     parameters: {
       type: "object",
       properties: {
@@ -3690,8 +3703,13 @@ const startProjectClosedLoop: RegisteredTool = {
         },
         run_baseline: {
           type: "boolean",
-          description: "是否先做未修改基线回编+编译验证，默认 true。完整闭环必须保持 true。",
+          description: "是否先做未修改基线回编+编译验证，默认 true。",
           default: true,
+        },
+        continue_on_baseline_failure: {
+          type: "boolean",
+          description: "用户明确要求修复原有编译失败时可设 true。仅 ECL 编译阶段失败且快照成功时继续；基线生成/回包失败仍停止。",
+          default: false,
         },
       },
       required: ["goal"],
@@ -3721,6 +3739,7 @@ const startProjectClosedLoop: RegisteredTool = {
         modulePaths,
         staticLink: readBoolean(args, "static_link", true),
         runBaseline: readBoolean(args, "run_baseline", true),
+        continueOnBaselineFailure: readBoolean(args, "continue_on_baseline_failure", false),
         onStatus: ctx.onStatus,
         signal: ctx.signal,
       },
@@ -3895,6 +3914,11 @@ const closedLoopBuild: RegisteredTool = {
       type: "object",
       properties: {
         code: { type: "string", description: "完整易语言源码。" },
+        module_paths: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选 .ec 模块路径；用户消息中的 .ec 绝对路径也会自动加入。",
+        },
         max_attempts: {
           type: "integer",
           description: "工具链层最大重试次数（仅做 e-packager+ecl 层重试，不修改源码）。默认 1。",
@@ -3914,6 +3938,11 @@ const closedLoopBuild: RegisteredTool = {
         3,
       ),
     );
+    const modulePaths = [
+      ...readStringArray(args, "module_paths"),
+      ...(ctx.modulePaths ?? []),
+      ...extractLocalPathsByExtension(ctx.userInput, "ec"),
+    ].filter((item, index, list) => list.indexOf(item) === index);
 
     let lastGenerated: ECodeProjectResult | null = null;
     let lastCompiled: CompileResult | null = null;
@@ -3922,19 +3951,24 @@ const closedLoopBuild: RegisteredTool = {
       lastGenerated = await invokeTask<ECodeProjectResult>("generate_efile_from_code", {
         code,
         outputPath: makeConfiguredEFilePath("generated.e", "generated") ?? "",
+        modulePaths: modulePaths.length ? modulePaths : null,
       }, ctx.signal);
       if (!lastGenerated.success || !lastGenerated.output_path) continue;
       lastCompiled = await invokeTask<CompileResult>("compile_efile", {
         sourcePath: lastGenerated.output_path,
         outputPath: makeConfiguredExePath(lastGenerated.output_path),
         staticLink: true,
+        modulePaths: modulePaths.length ? modulePaths : null,
       }, ctx.signal);
       if (lastCompiled.success) {
         return {
           success: true,
           attempts: attempt,
-          source_path: lastGenerated.output_path,
+          source_path: lastCompiled.source_path ?? lastGenerated.output_path,
+          input_sha256: lastCompiled.input_sha256,
           output_path: lastCompiled.output_path,
+          output_sha256: lastCompiled.output_sha256,
+          module_paths_used: modulePaths,
           diagnostics: lastCompiled.diagnostics ?? [],
         };
       }
@@ -3942,6 +3976,11 @@ const closedLoopBuild: RegisteredTool = {
     return {
       success: false,
       attempts: maxAttempts,
+      source_path: lastCompiled?.source_path ?? lastGenerated?.output_path ?? null,
+      input_sha256: lastCompiled?.input_sha256,
+      output_path: lastCompiled?.output_path ?? null,
+      output_sha256: lastCompiled?.output_sha256,
+      module_paths_used: modulePaths,
       diagnostics: lastCompiled?.diagnostics ?? [],
       generate_stderr: trimOutput(lastGenerated?.stderr ?? "", 1500),
       compile_stderr: trimOutput(lastCompiled?.stderr ?? "", 2500),

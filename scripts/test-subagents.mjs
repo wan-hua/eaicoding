@@ -68,6 +68,7 @@ function installRuntime(onModel, backend = () => { throw new Error('Unexpected n
   mockIPC(async (command, args) => {
     try {
       if (command === 'probe_easy_language_env') return env;
+      if (command === 'prepare_agent_context') return { instructions: { files: [], oversized: [], notes: [] }, probe: env };
       if (command === 'sync_easy_language_env') return { state: 'skipped', warnings: [], finished_at_ms: 0 };
       if (command === 'agent_runtime_settings') return { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: [], mcpServers: [], idleTimeoutSeconds: settings.idleTimeoutSeconds ?? 600 };
       if (command.startsWith('session_history_')) {
@@ -75,7 +76,6 @@ function installRuntime(onModel, backend = () => { throw new Error('Unexpected n
         if (command === 'session_history_checkpoint') return { checkpointId: 'fixture-' + args.request.sessionId };
         return undefined;
       }
-      if (command === 'collect_workspace_instructions') return { files: [], oversized: [], notes: [] };
       if (command === 'cancel_agent_task') { native.push({ command, args }); record({ type: 'cancel', requestId: args.requestId }); return true; }
       if (command === 'agent_runtime_request') {
         native.push({ command, args });

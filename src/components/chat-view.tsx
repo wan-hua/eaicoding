@@ -10,6 +10,7 @@ import { TrajectoryView } from "@/components/trajectory-view";
 import { TurnReview } from "@/components/turn-review";
 import { McpAppViewer } from "@/components/mcp-app-viewer";
 import { turnChanges } from "@/lib/turn-changes";
+import { buildAgentVerificationReceipt } from "@/lib/agent-verification";
 import "@/styles/code-work.css";
 import "@/styles/mcp-apps.css";
 import { WorkspacePane, type WorkspaceTab } from "@/components/workspace-pane";
@@ -105,13 +106,14 @@ import { cn } from "@/lib/utils";
 interface ChatViewProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  onOpenSettings: (section: string) => void;
   settingsOpen?: boolean;
 }
 
 interface ComposerDraft { text: string; files: string[]; images: ChatImage[] }
 const EMPTY_DRAFT: ComposerDraft = { text: "", files: [], images: [] };
 
-export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }: ChatViewProps) {
+export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, settingsOpen = false }: ChatViewProps) {
   const { t } = useTranslation();
   const session = useActiveSession();
   // Per-field selectors: subscribing to the whole store would re-render this
@@ -259,6 +261,12 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   const [previewWidth, setPreviewWidth] = useState(520);
   const { rootRef: scrollRootRef, contentRef: scrollContentRef, showLatest, toLatest } = useChatScroll(activeSessionId, session?.messages);
   const accountSignedIn = useDeepSeekAccount(s => s.view.signedIn);
+  const profiles = useSettingsStore(s => s.profiles);
+  const activeProfileId = useSettingsStore(s => s.activeProfileId);
+  const selectedProfile = profiles.find(profile => profile.id === activeProfileId) ?? profiles[0];
+  const modelReady = accountSignedIn || Boolean(selectedProfile?.authMode === "api-key"
+    && selectedProfile.models?.some(model => model.id === selectedProfile.model)
+    && (selectedProfile.credentialConfigured || selectedProfile.envKey?.trim()));
   useEffect(() => {
     if (accountSignedIn) return;
     for (const run of runs.current.values()) {
@@ -1005,6 +1013,27 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
                     <p className="text-sm leading-6">
                       {t("chat.welcomeDescription")}
                     </p>
+                    <section className="mx-auto mt-5 grid max-w-xl gap-3 rounded-xl border border-border/70 bg-background/80 p-4 text-left shadow-sm" aria-label="开始前设置">
+                      <div className="flex items-center justify-between gap-4 text-sm">
+                        <span className="text-muted-foreground">模型连接</span>
+                        <span className={modelReady ? "text-foreground" : "text-amber-600 dark:text-amber-400"}>{modelReady ? "已配置" : "需要配置或登录"}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-4 text-sm">
+                        <span className="text-muted-foreground">工作区</span>
+                        <span className="max-w-[65%] truncate text-right text-foreground" aria-label={workspace ? `工作区 ${workspace}` : undefined}>{workspace ? fileName(workspace) : "正在读取默认目录"}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <Button type="button" variant="secondary" size="sm" aria-label="打开模型设置" onClick={() => onOpenSettings("providers")}>模型设置</Button>
+                        <Button type="button" variant="secondary" size="sm" aria-label="选择工作区" onClick={() => void chooseWorkspace()}>选择工作区</Button>
+                      </div>
+                      <p className="text-xs leading-5 text-muted-foreground">易语言工具链会在首次解析或编译时检查。发送任务后，回执会标明文件改动和编译验证状态。</p>
+                    </section>
+                    <section className="mx-auto flex max-w-xl flex-wrap items-center justify-center gap-2" aria-label="常见任务">
+                      <span className="mr-1 text-xs">快速开始</span>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请只读分析当前工作区的易语言工程结构、模块依赖和主要事件，先给出简明结论，不修改文件。")}>检查工程</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请根据当前工作区中的最新易语言编译日志定位错误，解释根因并给出最小修复方案。确认后再改动源码，最后重新验证。")}>分析编译错误</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请在当前工作区创建一个简单易语言窗口，包含标题、输入框和确认按钮。先检查现有工程约定，再生成可编辑源码并验证。")}>生成窗口</Button>
+                    </section>
                   </div>
                 </div>
               )}
@@ -1229,6 +1258,7 @@ const MessageBubble = memo(function MessageBubble({
         )}
 
         {!isUser && trace && <AgentArtifacts trace={trace} />}
+        {!isUser && !message.isStreaming && trace && <AgentVerificationReceipt trace={trace} />}
         {!message.isStreaming && (displayContent || isUser) && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} onRollback={isUser ? () => onRollback(message) : undefined} rollbackDisabled={rollbackDisabled || !message.historyCheckpointId} rollbackUnavailable={!message.historyCheckpointId} />}
         {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={onResume}>从执行检查点恢复</button>}
         {codeWorkView && changes.length > 0 && <button type="button" className="turn-changes-summary" onClick={() => onReview(message.id)}><Code size={14} />{changes.length} 个文件已更改<span>查看本轮改动</span></button>}
@@ -1308,6 +1338,39 @@ function AgentArtifacts({ trace }: { trace: AgentTrace }) {
   }, [trace]);
   if (!paths.length) return null;
   return <div className="agent-artifacts">{paths.map(path => <button type="button" key={path} onClick={() => void openPath(path).catch(error => toast.error(`打开失败：${String(error)}`))}><FileText size={14} />{fileName(path)}<span>打开</span></button>)}</div>;
+}
+
+function AgentVerificationReceipt({ trace }: { trace: AgentTrace }) {
+  const receipt = useMemo(() => buildAgentVerificationReceipt(trace), [trace]);
+  if (!receipt) return null;
+  const buildStatus = {
+    "not-run": "本轮未执行编译",
+    passed: "最近一次构建成功",
+    failed: "最近一次构建失败",
+    "after-change": "构建后仍有源码改动",
+    unknown: "构建结果待核对",
+  }[receipt.build];
+  return <section className="agent-verification-receipt" aria-label="任务验证回执">
+    <strong>核对记录</strong>
+    {receipt.changedFiles > 0 && <span>记录到 {receipt.changedFiles} 个源码文件改动</span>}
+    <span>{buildStatus}</span>
+    {receipt.analysisCoverage !== null && <span>{receipt.analysisCoverage ? "工程扫描覆盖完整" : "工程扫描存在未覆盖项"}</span>}
+    {receipt.buildEvidence?.sourcePath && <span title={`实际送交 ECL 编译的 .e 文件：${receipt.buildEvidence.sourcePath}`}>
+      编译源 {fileName(receipt.buildEvidence.sourcePath)}
+    </span>}
+    {receipt.buildEvidence?.sourceSha256 && <span title={`实际送交 ECL 编译的 .e 文件 SHA-256：${receipt.buildEvidence.sourceSha256}`}>
+      源哈希 {receipt.buildEvidence.sourceSha256.slice(0, 12)}
+    </span>}
+    {receipt.buildEvidence?.outputPath && <span title={`编译产物：${receipt.buildEvidence.outputPath}`}>
+      产物 {fileName(receipt.buildEvidence.outputPath)}
+    </span>}
+    {receipt.buildEvidence?.outputSha256 && <span title={`编译产物 SHA-256：${receipt.buildEvidence.outputSha256}`}>
+      产物哈希 {receipt.buildEvidence.outputSha256.slice(0, 12)}
+    </span>}
+    {receipt.buildEvidence?.modulePaths.map((path) => <span key={path} title={`实际传入编译的模块：${path}`}>
+      模块 {fileName(path)}
+    </span>)}
+  </section>;
 }
 
 // ---------------------------------------------------------------------------

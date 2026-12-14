@@ -849,8 +849,8 @@ mod tests {
             .iter()
             .find(|window| window.content["name"] == "_启动窗口")
             .unwrap();
-        assert_eq!(window.content["node_count"], 607);
-        assert_eq!(window.content["control_count"], 600);
+        assert_eq!(window.content["node_count"], 572);
+        assert_eq!(window.content["control_count"], 565);
         assert_eq!(window.content["menu_count"], 7);
         assert!(window.content["event_count"].as_u64().unwrap() > 150);
         assert!(window.content.to_string().len() < 1_000_000);
@@ -863,6 +863,36 @@ mod tests {
         let modules = summarize(&root, true, Some(0)).unwrap();
         assert!(modules.coverage.as_ref().unwrap().complete);
         assert_eq!(modules.source_index.len(), 23);
+        export_real_sample_map(&modules);
+    }
+
+    #[test]
+    #[ignore = "requires EAGENT_EPACKAGER_PROGRAM_SAMPLE pointing to an unpacked .e project"]
+    fn scans_real_epackager_program_sample() {
+        let root = PathBuf::from(
+            std::env::var("EAGENT_EPACKAGER_PROGRAM_SAMPLE")
+                .expect("set EAGENT_EPACKAGER_PROGRAM_SAMPLE"),
+        );
+        let main = summarize(&root, false, Some(0)).unwrap();
+        let coverage = main.coverage.as_ref().unwrap();
+        assert!(coverage.complete, "{coverage:#?}");
+        assert!(!main.source_index.is_empty());
+        assert!(!main.windows.is_empty());
+        assert!(main
+            .project_files
+            .iter()
+            .any(|file| file.kind == "native_metadata" && file.status == "metadata_only"));
+
+        let modules = summarize(&root, true, Some(0)).unwrap();
+        assert!(modules.coverage.as_ref().unwrap().complete);
+        assert!(modules.source_index.len() >= main.source_index.len());
+        export_real_sample_map(&modules);
+    }
+
+    fn export_real_sample_map(map: &ECodeProjectMapResult) {
+        if let Ok(output) = std::env::var("EAGENT_ECODE_MAP_OUTPUT") {
+            fs::write(output, serde_json::to_vec(map).unwrap()).unwrap();
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { copyFile, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { catalog } from '../runtime/model-runtime.mjs';
@@ -37,6 +37,5 @@ for (const root of roots) {
 await writeFile(destination + '/THIRD-PARTY-LICENSES.txt', notices.join('\n'));
 await writeFile('src/lib/provider-auth-catalog.json', JSON.stringify(catalog));
 await writeFile(destination + '/manifest.json', JSON.stringify({ node: process.versions.node, piAI: '1.1.0', sha256: createHash('sha256').update(await readFile(destination + '/host.cjs')).digest('hex') }, null, 2));
-await mkdir('.tmp', { recursive: true });
-await writeFile('.tmp/model-runtime-metafile.json', JSON.stringify(result.metafile));
+await rm('.tmp/model-runtime-metafile.json', { force: true });
 console.log('Prepared bundled model runtime: Node ' + process.versions.node + ', ' + catalog.length + ' providers.');

@@ -238,5 +238,5 @@ try {
   await context?.close();
   for (const [key, value] of Object.entries(environment)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   if (path.dirname(temp) !== path.resolve(projectTmp) || !path.basename(temp).startsWith('model-providers-ui-')) throw new Error('Unexpected browser fixture cleanup path');
-  await rm(temp, { recursive: true, force: true });
+  await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

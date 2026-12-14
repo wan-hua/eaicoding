@@ -45,7 +45,7 @@ if (process.argv.includes('--mcp-fixture')) {
   const runtime = new AgentRuntime();
   try {
     await runtime.operate({ operation: 'validate' }, config);
-    await runtime.operate({ operation: 'scope.open', scopeId: 'fixture', workspaceRoot: workspace, readRoots: [source], outputRoots: [], readOnly: false, permissionMode: 'workspace-write' }, config);
+    await runtime.operate({ operation: 'scope.open', scopeId: 'fixture', workspaceRoot: workspace, readOnly: false, permissionMode: 'workspace-write' }, config);
     await runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: path.join(outside, 'sibling.txt'), write: false }] }, config);
     await assert.rejects(runtime.operate({ operation: 'scope.check', scopeId: 'fixture', paths: [{ path: source, write: true }] }, config), /超出工作区/);
     await runtime.operate({ operation: 'scope.grant', scopeId: 'fixture', path: source, write: false }, config);

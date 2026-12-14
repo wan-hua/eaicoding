@@ -61,6 +61,7 @@ export interface ClosedLoopWorkflowInput {
   modulePaths?: string[];
   staticLink?: boolean;
   runBaseline?: boolean;
+  continueOnBaselineFailure?: boolean;
   sourceOutputPath?: string | null;
   exeOutputPath?: string | null;
   onStatus?: (status: string) => void;
@@ -642,7 +643,10 @@ async function buildECodeProjectForWorkflow(input: {
     },
     compiled: {
       success: compiled.success,
+      source_path: compiled.source_path ?? generated.output_path,
       output_path: compiled.output_path,
+      input_sha256: compiled.input_sha256,
+      output_sha256: compiled.output_sha256,
       diagnostics: compiled.diagnostics ?? [],
       stdout: trimOutput(compiled.stdout, 2_500),
       stderr: trimOutput(compiled.stderr, 5_000),
@@ -722,8 +726,12 @@ function makeStartInstruction(result: {
     .slice(0, 8)
     .map((path, index) => `${index + 1}. ${path}`)
     .join("\n");
+  const baselineNote = result.baseline && !result.baseline.success
+    ? "The unmodified project failed its baseline ECL compile. This is pre-existing evidence. Continue only with the requested compile repair, keep the original diagnostics separate from new failures, and do not report the project as building until a later finish_project_closed_loop succeeds."
+    : "";
   return [
     "Closed-loop project workspace is ready.",
+    baselineNote,
     result.snapshotComplete
       ? "A complete rollback snapshot has been captured."
       : "Snapshot is partial because the project has more files than the current map returned; only edit files included in recommended reads/snapshot.",
@@ -968,7 +976,10 @@ export async function startProjectClosedLoopWorkflow(
     await stage(logs, "write_workflow_state", "Writing closed-loop workflow state", input.onStatus, () =>
       writeWorkflowState(state, input.signal));
 
-    const readyForEdit = baseline ? baseline.success : true;
+    const canRepairCompileFailure = input.continueOnBaselineFailure === true
+      && baseline?.success === false
+      && baseline.stage === "ecl_compile";
+    const readyForEdit = baseline ? baseline.success || canRepairCompileFailure : true;
     const recommendedReads = recommendedReadsFrom(projectMap, analysis, contextPack);
 
     return {

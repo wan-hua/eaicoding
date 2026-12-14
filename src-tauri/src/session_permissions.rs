@@ -307,6 +307,7 @@ pub(crate) fn reset_terminals() -> Result<(), String> {
 }
 
 const READ_COMMANDS: &[&str] = &[
+    "parse_efile",
     "summarize_ecode_project_for_agent",
     "read_project_snapshot",
     "diff_project_snapshot",
@@ -314,11 +315,10 @@ const READ_COMMANDS: &[&str] = &[
     "list_workspace_directory",
     "scan_easy_language_env",
     "probe_easy_language_env",
-    "collect_workspace_instructions",
+    "prepare_agent_context",
     "search_jingyi_module_rust",
 ];
 const WRITE_COMMANDS: &[&str] = &[
-    "parse_efile",
     "inspect_support_library",
     "snapshot_project",
     "restore_project_snapshot",
@@ -350,8 +350,7 @@ fn native_write_command_matches_tool(tool: &str, command: &str) -> bool {
         ),
         "start_project_closed_loop" => matches!(
             command,
-            "parse_efile"
-                | "export_efile_to_ecode"
+            "export_efile_to_ecode"
                 | "generate_efile_from_ecode"
                 | "compile_efile"
                 | "snapshot_project"
@@ -368,6 +367,7 @@ fn native_write_command_matches_tool(tool: &str, command: &str) -> bool {
 
 fn native_read_command_matches_tool(tool: &str, command: &str) -> bool {
     match command {
+        "parse_efile" => matches!(tool, "parse_efile" | "start_project_closed_loop"),
         "read_text_file_for_agent" => matches!(
             tool,
             "read_file"
@@ -377,6 +377,7 @@ fn native_read_command_matches_tool(tool: &str, command: &str) -> bool {
                 | "finish_project_closed_loop"
                 | "restore_project_snapshot"
         ),
+        "prepare_agent_context" => tool == "prepare_agent_context",
         "list_workspace_directory" => tool == "list_workspace_files",
         "scan_easy_language_env" => tool == "scan_easy_language_env",
         "summarize_ecode_project_for_agent" => {
@@ -473,6 +474,30 @@ fn direct_read_payload_matches(
     payload: &Value,
 ) -> bool {
     match command {
+        "parse_efile" => {
+            let Some(expected_path) = call.arguments["target_path"].as_str().map(str::trim) else {
+                return false;
+            };
+            let path = Path::new(expected_path);
+            payload_has_only_fields(payload, &["filePath"])
+                && !expected_path.is_empty()
+                && path.is_absolute()
+                && path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("e") || extension.eq_ignore_ascii_case("ec")
+                })
+                && payload["filePath"].as_str() == Some(expected_path)
+        }
+        "prepare_agent_context" => {
+            let expected_root = call.arguments["workspace_root"].as_str();
+            let actual_root = payload["workspaceRoot"].as_str();
+            payload_has_only_fields(payload, &["workspaceRoot"])
+                && expected_root.is_some_and(|root| {
+                    canonical(Path::new(root)).is_ok_and(|root| root == scope_root)
+                })
+                && actual_root.is_some_and(|root| {
+                    canonical(Path::new(root)).is_ok_and(|root| root == scope_root)
+                })
+        }
         "read_text_file_for_agent" => {
             if matches!(
                 call.tool.as_str(),
@@ -530,12 +555,21 @@ fn direct_read_payload_matches(
                 .as_i64()
                 .map(|offset| offset.max(0) as u64)
                 .unwrap_or(0);
-            payload_has_only_fields(payload, &["root", "directory", "offset"])
+            // Reads use the same host-readable path scope in every permission mode.
+            // Workspace-write restricts mutations, not discovery or analysis.
+            let expected_allow_outside = true;
+            let directory_is_allowed = expected_directory.is_none_or(|directory| {
+                Path::new(directory).is_absolute()
+                    && canonical(Path::new(directory)).is_ok_and(|directory| directory.is_dir())
+            });
+            payload_has_only_fields(payload, &["root", "directory", "offset", "allowOutside"])
                 && payload["root"].as_str().is_some_and(|root| {
                     canonical(Path::new(root)).is_ok_and(|root| root == scope_root)
                 })
                 && expected_directory == actual_directory
                 && payload["offset"].as_u64() == Some(expected_offset)
+                && payload["allowOutside"].as_bool() == Some(expected_allow_outside)
+                && directory_is_allowed
         }
         "scan_easy_language_env" => payload_has_only_fields(payload, &[]),
         "search_jingyi_module_rust" => {
@@ -947,12 +981,6 @@ fn apply_search_replace_payload_matches(call: &Call, payload: &Value) -> bool {
 
 fn direct_write_payload_matches(call: &Call, command: &str, payload: &Value) -> bool {
     match (call.tool.as_str(), command) {
-        ("parse_efile", "parse_efile") => {
-            let path = call.arguments["file_path"].as_str().map(str::trim);
-            payload_has_only_fields(payload, &["filePath"])
-                && payload.get("filePath").is_some()
-                && path.is_some_and(|path| !path.is_empty() && payload["filePath"] == path)
-        }
         ("inspect_support_library", "inspect_support_library") => {
             let fne_path = call.arguments["fne_path"].as_str().map(str::trim);
             let query = call.arguments["query"]
@@ -1043,9 +1071,11 @@ fn direct_write_payload_matches(call: &Call, command: &str, payload: &Value) -> 
             ) && payload["staticLink"].as_bool()
                 == Some(call.arguments["static_link"].as_bool().unwrap_or(true))
         }
-        ("build_original_efile_baseline", "export_efile_to_ecode") => {
-            native_arguments_match(call, payload, &[("sourcePath", "target_path")])
-        }
+        ("build_original_efile_baseline", "export_efile_to_ecode") => native_arguments_match(
+            call,
+            payload,
+            &[("sourcePath", "target_path"), ("outputDir", "output_path")],
+        ),
         ("build_original_efile_baseline", "generate_efile_from_ecode") => {
             native_arguments_match(call, payload, &[("outputPath", "output_path")])
         }
@@ -1060,12 +1090,11 @@ fn direct_write_payload_matches(call: &Call, command: &str, payload: &Value) -> 
             ) && payload["staticLink"].as_bool()
                 == Some(call.arguments["static_link"].as_bool().unwrap_or(true))
         }
-        ("start_project_closed_loop", "parse_efile") => {
-            native_arguments_match(call, payload, &[("filePath", "target_path")])
-        }
-        ("start_project_closed_loop", "export_efile_to_ecode") => {
-            native_arguments_match(call, payload, &[("sourcePath", "target_path")])
-        }
+        ("start_project_closed_loop", "export_efile_to_ecode") => native_arguments_match(
+            call,
+            payload,
+            &[("sourcePath", "target_path"), ("outputDir", "output_path")],
+        ),
         ("start_project_closed_loop", "snapshot_project") => {
             native_request_project_matches(call, payload, "ecode_dir")
         }
@@ -1525,6 +1554,12 @@ pub fn check_invoke(command: &str, payload: &Value) -> Result<(), String> {
 
 fn check_invoke_inner(command: &str, payload: &Value) -> Result<(), String> {
     let Some(permission) = payload.get("agentPermission") else {
+        if command == "list_workspace_directory" && payload["allowOutside"] == true {
+            return Err("工作区外目录浏览需要完全权限调用许可".into());
+        }
+        if command == "prepare_agent_context" {
+            return Err("Agent 上下文预加载需要有效调用许可".into());
+        }
         if command.starts_with("agent_terminal_") {
             return Err("Agent终端需要有效调用许可".into());
         }
@@ -1789,6 +1824,48 @@ mod tests {
         payload["commandId"] = result["commandId"].clone();
         payload
     }
+
+    #[test]
+    fn compound_efile_exports_accept_and_bind_derived_output_directories() {
+        let scope = ToolScope::new("danger-full-access");
+        let source = scope.root.join("source.e").to_string_lossy().into_owned();
+        let output_dir = scope
+            .root
+            .join("exported-project")
+            .to_string_lossy()
+            .into_owned();
+
+        for (call_id, tool, arguments) in [
+            (
+                "baseline",
+                "build_original_efile_baseline",
+                json!({"target_path":source}),
+            ),
+            (
+                "closed-loop",
+                "start_project_closed_loop",
+                json!({"target_path":source,"goal":"verify baseline"}),
+            ),
+        ] {
+            scope.call(call_id, tool, arguments, false, true, json!([]));
+            let payload = authorize_native(
+                &scope,
+                call_id,
+                "export_efile_to_ecode",
+                &json!({
+                    "agentPermission":scope.permission(call_id),
+                    "sourcePath":source,
+                    "outputDir":output_dir
+                }),
+            );
+
+            let mut changed_output = payload.clone();
+            changed_output["outputDir"] = json!(scope.root.join("other-project"));
+            assert!(check_invoke("export_efile_to_ecode", &changed_output).is_err());
+            check_invoke("export_efile_to_ecode", &payload).unwrap();
+        }
+    }
+
     impl Drop for ToolScope {
         fn drop(&mut self) {
             let _ = prepare_runtime(&json!({"operation":"scope.close","scopeId":self.id}));
@@ -3150,5 +3227,197 @@ mod tests {
         assert!(check_invoke("agent_terminal_open", &json!({})).is_err());
         assert!(check_invoke("read_window_controls_for_agent", &json!({})).is_err());
         assert!(check_invoke("edit_window_controls_for_agent", &json!({})).is_err());
+        assert!(check_invoke(
+            "prepare_agent_context",
+            &json!({"workspaceRoot":"C:/workspace"})
+        )
+        .is_err());
+        assert!(check_invoke(
+            "list_workspace_directory",
+            &json!({"root":"C:/workspace","directory":"C:/outside","offset":0,"allowOutside":true})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn read_only_parse_is_bound_to_one_absolute_efile_path() {
+        let scope = ToolScope::new("read-only");
+        let source = scope
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("{}.ec", scope.id));
+        std::fs::write(&source, b"module fixture").unwrap();
+        scope.call(
+            "parse",
+            "parse_efile",
+            json!({"target_path":source}),
+            true,
+            false,
+            json!([]),
+        );
+        let payload = authorize_native(
+            &scope,
+            "parse",
+            "parse_efile",
+            &json!({"agentPermission":scope.permission("parse"),"filePath":source}),
+        );
+        check_invoke("parse_efile", &payload).unwrap();
+
+        let mut changed_path = payload.clone();
+        changed_path["filePath"] = json!(scope.root.join("other.ec"));
+        assert!(check_invoke("parse_efile", &changed_path).is_err());
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"parse",
+            "command":"parse_efile",
+            "payload":{"agentPermission":scope.permission("parse"),"filePath":source,"extra":true}
+        }))
+        .is_err());
+        std::fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn every_permission_mode_can_list_an_external_directory_for_reading() {
+        let scope = ToolScope::new("danger-full-access");
+        let outside = scope
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("{}-outside", scope.id));
+        std::fs::create_dir(&outside).unwrap();
+        let source = outside.join("project.e");
+        std::fs::write(&source, b"project fixture").unwrap();
+        scope.call(
+            "closed-loop-parse",
+            "start_project_closed_loop",
+            json!({"target_path":source}),
+            false,
+            false,
+            json!([]),
+        );
+        let parse_payload = authorize_native(
+            &scope,
+            "closed-loop-parse",
+            "parse_efile",
+            &json!({
+                "agentPermission":scope.permission("closed-loop-parse"),
+                "filePath":source
+            }),
+        );
+        check_invoke("parse_efile", &parse_payload).unwrap();
+        scope.call(
+            "browse",
+            "list_workspace_files",
+            json!({"directory":outside,"offset":0}),
+            true,
+            false,
+            json!([]),
+        );
+        let payload = authorize_native(
+            &scope,
+            "browse",
+            "list_workspace_directory",
+            &json!({
+                "agentPermission":scope.permission("browse"),
+                "root":scope.root,
+                "directory":outside,
+                "offset":0,
+                "allowOutside":true
+            }),
+        );
+        check_invoke("list_workspace_directory", &payload).unwrap();
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":scope.id,
+            "callId":"browse",
+            "command":"list_workspace_directory",
+            "payload":{"agentPermission":scope.permission("browse"),"root":scope.root,"directory":outside,"offset":0,"allowOutside":false}
+        }))
+        .is_err());
+
+        let restricted = ToolScope::new("workspace-write");
+        restricted.call(
+            "browse",
+            "list_workspace_files",
+            json!({"directory":outside,"offset":0}),
+            true,
+            false,
+            json!([]),
+        );
+        let restricted_payload = authorize_native(
+            &restricted,
+            "browse",
+            "list_workspace_directory",
+            &json!({
+                "agentPermission":restricted.permission("browse"),
+                "root":restricted.root,
+                "directory":outside,
+                "offset":0,
+                "allowOutside":true
+            }),
+        );
+        check_invoke("list_workspace_directory", &restricted_payload).unwrap();
+        assert!(issue_native_command(&json!({
+            "operation":"scope.command.open",
+            "scopeId":restricted.id,
+            "callId":"browse",
+            "command":"list_workspace_directory",
+            "payload":{"agentPermission":restricted.permission("browse"),"root":restricted.root,"directory":outside,"offset":0,"allowOutside":false}
+        }))
+        .is_err());
+
+        let read_only = ToolScope::new("read-only");
+        read_only.call(
+            "browse",
+            "list_workspace_files",
+            json!({"directory":outside,"offset":0}),
+            true,
+            false,
+            json!([]),
+        );
+        let read_only_payload = authorize_native(
+            &read_only,
+            "browse",
+            "list_workspace_directory",
+            &json!({
+                "agentPermission":read_only.permission("browse"),
+                "root":read_only.root,
+                "directory":outside,
+                "offset":0,
+                "allowOutside":true
+            }),
+        );
+        check_invoke("list_workspace_directory", &read_only_payload).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn agent_context_preload_is_bound_to_the_active_workspace_and_one_use() {
+        let scope = ToolScope::new("workspace-write");
+        let workspace = scope.root.to_string_lossy().into_owned();
+        scope.call(
+            "context",
+            "prepare_agent_context",
+            json!({"workspace_root":workspace}),
+            true,
+            false,
+            json!([]),
+        );
+        let payload = authorize_native(
+            &scope,
+            "context",
+            "prepare_agent_context",
+            &json!({"agentPermission":scope.permission("context"),"workspaceRoot":workspace}),
+        );
+        let mut changed_root = payload.clone();
+        changed_root["workspaceRoot"] = json!("C:/outside");
+        assert!(check_invoke("prepare_agent_context", &changed_root).is_err());
+        let mut extra_path = payload.clone();
+        extra_path["filePath"] = json!("C:/outside/secret.txt");
+        assert!(check_invoke("prepare_agent_context", &extra_path).is_err());
+        check_invoke("prepare_agent_context", &payload).unwrap();
+        assert!(check_invoke("prepare_agent_context", &payload).is_err());
     }
 }

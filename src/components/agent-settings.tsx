@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
 import { toast } from 'sonner';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -43,8 +42,6 @@ function AgentPanel({ config, edit }: { config: AgentRuntimeSettings; edit: Edit
     <p>自动压缩历史并保留目标、计划和工具证据；执行检查点保存在本机，可从中断位置恢复。</p>
     <label className="agent-setting-field">模型空闲超时（秒）<Input type="number" min={60} max={3600} aria-label="模型空闲超时" value={config.idleTimeoutSeconds} onChange={event => edit({ idleTimeoutSeconds: Number(event.target.value) })} /></label>
     <p>默认 600 秒；收到正文、思考或协议活动时重新计时。单轮最长一小时。</p>
-    <label className="agent-setting-field">额外授权目录（每行一个绝对路径）<Textarea aria-label="额外授权目录" value={config.additionalRoots.join('\n')} onChange={event => edit({ additionalRoots: lines(event.target.value) })} /></label>
-    <div className="agent-settings-actions"><Button variant="outline" onClick={() => void addDirectory('additionalRoots', config, edit)}>添加授权目录</Button></div>
     <label className="agent-setting-toggle"><input type="checkbox" checked={config.commandsEnabled} onChange={event => edit({ commandsEnabled: event.target.checked })} />启用命令、交互终端与测试工具</label>
     <p>仅运行下面列出的程序。交互终端默认使用 powershell.exe，也须列入白名单。程序可访问当前账户的文件和网络；仅添加可信程序。</p>
     <label className="agent-setting-field">允许执行的程序（每行一个名称或绝对路径）<Textarea aria-label="允许执行的程序" value={config.allowedExecutables.join('\n')} onChange={event => edit({ allowedExecutables: lines(event.target.value) })} /></label>
@@ -86,11 +83,12 @@ export default function AgentSettings({ section, initialTab = 'skills' }: { sect
   const save = async () => {
     if (!config) return;
     const draft = config;
-    const latest = await getRuntimeSettings();
+    const currentSettings = { ...await getRuntimeSettings() } as AgentRuntimeSettings & { additionalRoots?: unknown };
+    delete currentSettings.additionalRoots;
     const patch = section === 'agent'
-      ? { additionalRoots: draft.additionalRoots, commandsEnabled: draft.commandsEnabled, allowedExecutables: draft.allowedExecutables, idleTimeoutSeconds: draft.idleTimeoutSeconds }
+      ? { commandsEnabled: draft.commandsEnabled, allowedExecutables: draft.allowedExecutables, idleTimeoutSeconds: draft.idleTimeoutSeconds }
       : { mcpServers: draft.mcpServers };
-    const result = await saveRuntimeSettings({ ...latest, ...patch });
+    const result = await saveRuntimeSettings({ ...currentSettings, ...patch });
     // Keep edits made while the request was in flight, including drafts in the other tab.
     setConfig(current => current ? { ...result, ...Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== draft[key as keyof AgentRuntimeSettings])) } : result);
     return result;
@@ -111,9 +109,4 @@ export default function AgentSettings({ section, initialTab = 'skills' }: { sect
     {error && <p role="alert" className="agent-settings-error">{error}</p>}
     {(section === 'agent' || tab === 'mcp') && <div className="agent-settings-actions"><Button disabled={busy || skillsBusy || importBusy} onClick={() => void action(async () => { await save(); toast.success('Agent 设置已保存，下次任务生效'); })}>{busy ? '处理中…' : '保存设置'}</Button></div>}
   </section>;
-}
-
-async function addDirectory(field: 'additionalRoots', config: AgentRuntimeSettings, edit: Editor) {
-  const directory = await open({ directory: true, multiple: false });
-  if (typeof directory === 'string') edit({ [field]: [...new Set([...config[field], directory])] });
 }

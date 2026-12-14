@@ -25,7 +25,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static SETTINGS_WRITE: Mutex<()> = Mutex::const_new(());
 
 fn defaults() -> Value {
-    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "additionalRoots": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet", "powershell.exe"], "mcpServers": [], "idleTimeoutSeconds": 600 })
+    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet", "powershell.exe"], "mcpServers": [], "idleTimeoutSeconds": 600 })
 }
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
@@ -36,8 +36,14 @@ fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 }
 pub(crate) async fn settings(app: &AppHandle) -> Result<Value, String> {
     match tokio::fs::read_to_string(settings_path(app)?).await {
-        Ok(encrypted) => serde_json::from_str(&crypto::decrypt_secret(encrypted)?)
-            .map_err(|_| "Agent 设置文件损坏".into()),
+        Ok(encrypted) => {
+            let mut config: Value = serde_json::from_str(&crypto::decrypt_secret(encrypted)?)
+                .map_err(|_| "Agent 设置文件损坏")?;
+            if let Some(config) = config.as_object_mut() {
+                config.remove("additionalRoots");
+            }
+            Ok(config)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(defaults()),
         Err(error) => Err(error.to_string()),
     }

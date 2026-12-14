@@ -81,7 +81,7 @@ export function McpAppViewer({ descriptor, call, result }: { descriptor: McpAppD
 
       app.scopeId = 'mcp_app_' + crypto.randomUUID();
       registerPermissionScope(app.scopeId, session?.id, true);
-      await extensionRequest({ operation: 'scope.open', scopeId: app.scopeId, workspaceRoot, readRoots: [], outputRoots: [], readOnly: true, permissionMode: 'read-only' }, app.controller.signal);
+      await extensionRequest({ operation: 'scope.open', scopeId: app.scopeId, workspaceRoot, readOnly: true, permissionMode: 'read-only' }, app.controller.signal);
       if (!isCurrent()) { releasePending(); return; }
 
       const listing = await extensionRequest<{ tools: McpTool[] }>({ operation: 'mcp.tools', scopeId: app.scopeId, serverId: server.id }, app.controller.signal);

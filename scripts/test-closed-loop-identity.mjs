@@ -170,6 +170,37 @@ try {
     return { analysisSignalForwarded: analysisSignal === signal, contextSignalForwarded: contextSignal === signal };
   });
 
+  await test('compile repair can continue from a failed ECL baseline while preserving diagnostics and snapshot identity', async () => {
+    hooks.set('compile_efile', args => ({ success: false, source_path: args.sourcePath, output_path: null, stdout: '', stderr: 'baseline compile failure', diagnostics: [] }));
+    const blocked = await api.startProjectClosedLoopWorkflow({ ecodeDir: A, goal: '修复原有编译失败', runBaseline: true }, deps);
+    assert.equal(blocked.baseline?.success, false);
+    assert.equal(blocked.ready_for_edit, false);
+    assert.match(blocked.next_instruction, /STOP before editing source/);
+
+    reset({ seed: false });
+    hooks.set('compile_efile', args => ({ success: false, source_path: args.sourcePath, output_path: null, stdout: '', stderr: 'baseline compile failure', diagnostics: [] }));
+    const start = await api.startProjectClosedLoopWorkflow({
+      ecodeDir: A, goal: '修复原有编译失败', runBaseline: true, continueOnBaselineFailure: true,
+    }, deps);
+    assert.equal(start.baseline?.stage, 'ecl_compile');
+    assert.equal(start.baseline?.success, false);
+    assert.equal(start.ready_for_edit, true, start.next_instruction);
+    assert.match(start.next_instruction, /pre-existing evidence/);
+    assert(!start.next_instruction.includes('STOP before editing source'));
+    const saved = JSON.parse(files.get(key(start.workflow_state_path)));
+    assert.equal(saved.baseline.success, false);
+    hooks.delete('compile_efile');
+    changes = [changed()];
+    const finished = await api.finishProjectClosedLoopWorkflow({
+      workflowId: start.workflow_id,
+      workflowStatePath: start.workflow_state_path,
+      snapshotPath: start.snapshot_path,
+      ecodeDir: A,
+    });
+    assert.equal(finished.success, true, finished.repair_instruction);
+    return { baselineStage: start.baseline.stage, baselineWasRecorded: saved.baseline.success === false, repairedBuildSucceeded: finished.success };
+  });
+
   await test('returned start state supports finish then explicit restore in one lifecycle', async () => {
     reset({ seed: false });
     const start = await api.startProjectClosedLoopWorkflow({ ecodeDir: A, goal: 'lifecycle', runBaseline: false }, deps);

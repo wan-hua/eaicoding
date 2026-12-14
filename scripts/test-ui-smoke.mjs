@@ -59,6 +59,8 @@ window.fixtureWorkspaceInstructionRoots = [];
 window.fixtureDeferDefaultWorkspace = new URLSearchParams(window.location.search).has('defer-default-workspace');
 window.fixtureRequests = [];
 window.fixtureStreams = new Map();
+window.fixtureLatestVersion = 'v0.3.3';
+window.fixtureBuildInfo = { sourceRevision: '0123456789abcdef0123456789abcdef01234567', sourceDirty: true, sourceChangesSha256: 'a'.repeat(64), builtAt: '2026-12-14T00:00:00.000Z' };
 window.fixtureEncryptedHeaders = new Map();
 window.fixtureAgentSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['node'], mcpServers: [], idleTimeoutSeconds: 600 };
 window.fixtureAccountView = { signedIn: false, name: null, contact: null, phase: 'signed-out', error: null, attemptId: null };
@@ -78,7 +80,8 @@ mockIPC((cmd, args) => {
     window.fixtureCaptionRequest = { ...args, active: document.activeElement?.getAttribute('aria-label'), start: document.activeElement?.selectionStart, end: document.activeElement?.selectionEnd };
     return new Promise(resolve => { window.fixtureCloseCaption = resolve; });
   }
-  if (cmd === 'check_application_update') return { version: 'v0.1.8', url: 'https://github.com/ordinarykeys/eaicoding/releases/tag/v0.1.8' };
+  if (cmd === 'check_application_update') return { version: window.fixtureLatestVersion, url: 'https://github.com/wan-hua/eaicoding/releases/tag/' + encodeURIComponent(window.fixtureLatestVersion) };
+  if (cmd === 'application_build_info') return window.fixtureBuildInfo;
   if (cmd === 'deepseek_account_status') {
     if (window.fixtureAccountUnavailable) return { ...window.fixtureAccountView, signedIn: false };
     return { ...window.fixtureAccountView };
@@ -97,6 +100,7 @@ mockIPC((cmd, args) => {
     if (window.fixtureWorkflowRuntime) { const result = window.fixtureWorkflowRuntime(args.input); if (result !== undefined) return result; }
     if (args.input.operation === 'skills.list') return { skills: [{ name: 'fixture-skill', description: 'UI fixture skill', path: 'D:/fixture/.agents/skills/fixture/SKILL.md', directory: 'D:/fixture/.agents/skills/fixture' }], errors: [] };
     if (args.input.operation === 'mcp.tools') return { tools: [{ name: 'echo' }] };
+    if (args.input.operation === 'scope.command.open') return { commandId: 'fixture-context-command' };
     if (['validate', 'scope.open', 'scope.close', 'scope.check', 'scope.grant'].includes(args.input.operation)) return {};
     return {};
   }
@@ -165,9 +169,9 @@ mockIPC((cmd, args) => {
   }
   if (cmd === 'reset_bundled_eroot') return { state: 'done', source: null, target: 'D:/fixture/eagent-tools/eroot', copied_files: 0, copied_bytes: 0,
     kept_files: 0, skipped_files: 0, warnings: [], message: null, finished_at_ms: Date.now() };
-  if (cmd === 'collect_workspace_instructions') {
+  if (cmd === 'prepare_agent_context') {
     window.fixtureWorkspaceInstructionRoots.push(args.workspaceRoot);
-    return { project_root: 'D:/fixture', workspace_root: args.workspaceRoot, files: [], oversized: [], notes: [] };
+    return { instructions: { files: [], oversized: [], notes: [] }, probe: null };
   }
   if (cmd === 'default_workspace') {
     if (window.fixtureDeferDefaultWorkspace) return new Promise(resolve => {
@@ -537,6 +541,16 @@ try {
     assert.deepEqual(errors, []);
     console.log("PASS first send waits for the default workspace before checkpointing and running");
   } else {
+  await page.getByRole("button", { name: "打开模型设置", exact: true }).click();
+  await page.getByRole("tab", { name: "模型", selected: true }).waitFor();
+  await page.getByRole("tab", { name: "个人中心", exact: true }).click();
+  await page.getByRole("button", { name: "关闭设置", exact: true }).click();
+  await page.getByRole("dialog", { name: "设置", exact: true }).waitFor({ state: "hidden" });
+  console.log("PASS empty-chat setup guidance opens the model settings");
+  await page.getByRole("button", { name: "分析编译错误", exact: true }).click();
+  const composerInput = page.getByRole("textbox", { name: "消息输入框", exact: true });
+  assert.match(await composerInput.inputValue(), /最新易语言编译日志/);
+  await composerInput.fill("设置弹窗关闭后保留这份需求");
   assert.deepEqual(
     await page.locator(".harness-composer-send").evaluate((button) => {
       const rect = button.getBoundingClientRect(),
@@ -593,10 +607,22 @@ try {
   await page.evaluate(() => window.fixtureCloseCaption());
   await page.evaluate(() => window.fixtureEmit("caption-menu-action", "about"));
   await page.getByRole("dialog", { name: "关于 EAiCoding" }).waitFor();
+  await page.getByLabel("构建来源").waitFor();
   await page.screenshot({ path: path.join(screenshots, "application-about.png") });
   await page.getByRole("button", { name: "关闭", exact: true }).click();
   await page.evaluate(() => window.fixtureEmit("caption-menu-action", "updates"));
-  await page.getByText("最新发布版本 v0.1.8", { exact: true }).waitFor();
+  await page.getByText("发现新版本 v0.3.3", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => { window.fixtureLatestVersion = 'v0.3.2'; window.fixtureEmit("caption-menu-action", "updates"); });
+  await page.getByText("当前已是最新版本 0.3.2", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => { window.fixtureLatestVersion = 'v0.3.1'; window.fixtureEmit("caption-menu-action", "updates"); });
+  await page.getByText("当前版本 0.3.2 高于最新发布版本 v0.3.1", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "查看发布版本", exact: true }).waitFor();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.evaluate(() => { window.fixtureLatestVersion = 'invalid-tag'; window.fixtureEmit("caption-menu-action", "updates"); });
+  await page.getByText("更新服务返回无效版本。", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "查看发布版本", exact: true }).count(), 0);
   await page.getByRole("button", { name: "关闭", exact: true }).click();
   await page.evaluate(() => window.fixtureEmit("caption-menu-action", "exit"));
   await page.getByRole("dialog", { name: "退出 EAiCoding？" }).waitFor();
@@ -3140,7 +3166,14 @@ try {
       toolName: "compile_efile",
       ok: true,
       durationMs: 400,
-      content: { success: true, output_path: "D:/fixture/登录窗口.exe" },
+      content: {
+        success: true,
+        source_path: "D:/fixture/登录窗口.e",
+        input_sha256: "1".repeat(64),
+        output_path: "D:/fixture/登录窗口.exe",
+        output_sha256: "2".repeat(64),
+        module_paths_used: ["D:/fixture/精易模块.ec"],
+      },
     });
     trace.steps.push({
       index: 3,
@@ -3168,6 +3201,13 @@ try {
     2,
     ".e and .exe stay directly accessible",
   );
+  assert.match(await page.locator(".agent-verification-receipt").textContent(), /最近一次构建成功/);
+  const verificationReceipt = page.locator(".agent-verification-receipt");
+  assert.match(await verificationReceipt.textContent(), /源哈希 111111111111/);
+  assert.match(await verificationReceipt.textContent(), /产物哈希 222222222222/);
+  assert.match(await verificationReceipt.textContent(), /模块 精易模块\.ec/);
+  assert.equal(await verificationReceipt.getByText("源哈希 111111111111", { exact: true }).getAttribute("title"),
+    `实际送交 ECL 编译的 .e 文件 SHA-256：${"1".repeat(64)}`);
   assert.equal(
     await pane.getByRole("tab", { selected: true }).textContent(),
     "_启动窗口.xml",

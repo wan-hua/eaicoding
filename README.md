@@ -4,7 +4,7 @@ EAiCoding 是面向易语言开发者的 Windows AI 编程桌面应用，集成�
 
 当前源码版本：**0.3.2**。查看[本版发布说明](docs/releases/v0.3.2.md)、[更新记录](CHANGELOG.md)或 [GitHub Releases](https://github.com/wan-hua/eaicoding/releases)。
 
-[文档总览](docs/README.md) · [使用指南](docs/usage.md) · [开发与验证](docs/development.md) · [架构说明](docs/architecture.md) · [构建与发布](docs/releasing.md)
+[文档总览](docs/README.md) · [使用指南](docs/usage.md) · [开发与验证](docs/development.md) · [架构说明](docs/architecture.md) · [后续迭代规划](docs/roadmap.md) · [构建与发布](docs/releasing.md)
 
 ## 主要功能
 
@@ -50,10 +50,11 @@ npm run tauri -- dev
 | 安装包、便携包与发布附件 | `npm run package:release` |
 | 确定性回归快测 | `npm run test:quick` |
 | 快测加隔离浏览器回归 | `npm run test:all` |
+| Windows CI 完整确定性回归 | `npm run test:ci` |
 
 发布目录、版本同步、校验值与 GitHub Release 操作见[构建与发布](docs/releasing.md)。测试命令按变更范围选择，文档中的历史验证记录不代表当前源码已重跑。
 
-`test:quick` 运行 Agent、状态同步、模型配置、工程 fixture 及本地向量模型推理，不启动交互桌面、不调用远程模型服务；`test:all` 另外运行模型设置、扩展设置、会话回退、侧栏会话和缓存维护五组无头 Chromium 浏览器回归。`npm ci` 安装锁定的 Playwright 模块，运行浏览器回归前执行 `npx playwright install chromium`；其他浏览器与原生 GUI 测试分组见[开发与验证](docs/development.md)。`npm run prepare:models` 以及 `predev`/`prebuild` 会调用模型运行时准备脚本；它要求在 Windows x64 上使用 Node.js 22.19+，且 `node.exe` 同目录须提供 `LICENSE` 文件。
+`test:quick` 运行 Agent、状态同步、模型配置、工程 fixture 及本地向量模型推理，不启动交互桌面、不调用远程模型服务；`test:all` 另外运行模型设置、扩展设置、MCP Apps、会话回退、侧栏会话和缓存维护六组无头 Chromium 浏览器回归。`test:ci` 在这些测试之外运行其余确定性回归，原生 WebView2 和易语言工具链检查单独执行。`npm ci` 安装锁定的 Playwright 模块，运行浏览器回归前执行 `npx playwright install chromium`；其他浏览器与原生 GUI 测试分组见[开发与验证](docs/development.md)。`npm run prepare:models` 以及 `predev`/`prebuild` 会调用模型运行时准备脚本；它要求在 Windows x64 上使用 Node.js 22.19+，且 `node.exe` 同目录须提供 `LICENSE` 文件。
 
 ## 项目结构
 

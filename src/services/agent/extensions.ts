@@ -12,7 +12,7 @@ export interface McpServerConfig {
   url: string; headers: Record<string, string>; allowedTools: string[]; readOnlyTools: string[];
 }
 export interface AgentRuntimeSettings {
-  skillDirectories: string[]; disabledSkills: string[]; additionalRoots: string[];
+  skillDirectories: string[]; disabledSkills: string[];
   removedSkills?: string[];
   commandsEnabled: boolean; allowedExecutables: string[]; mcpServers: McpServerConfig[]; idleTimeoutSeconds: number;
 }
@@ -22,7 +22,7 @@ export interface ExtensionInventory { skills: ManagedSkillInfo[]; errors: { path
 export function manageExtensions<T = ExtensionInventory>(input: Record<string, unknown>): Promise<{ result: T; config: AgentRuntimeSettings }> {
   return invoke('agent_extensions_manage', { input });
 }
-export const defaultRuntimeSettings: AgentRuntimeSettings = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['git', 'npm.cmd', 'pnpm.cmd', 'node', 'cargo', 'python', 'dotnet', 'powershell.exe'], mcpServers: [], idleTimeoutSeconds: 600 };
+export const defaultRuntimeSettings: AgentRuntimeSettings = { skillDirectories: [], disabledSkills: [], commandsEnabled: false, allowedExecutables: ['git', 'npm.cmd', 'pnpm.cmd', 'node', 'cargo', 'python', 'dotnet', 'powershell.exe'], mcpServers: [], idleTimeoutSeconds: 600 };
 export const getRuntimeSettings = () => invoke<AgentRuntimeSettings>('agent_runtime_settings');
 export const saveRuntimeSettings = (config: AgentRuntimeSettings) => invoke<AgentRuntimeSettings>('agent_runtime_save_settings', { config });
 export function extensionRequest<T = unknown>(input: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
@@ -69,7 +69,7 @@ export function mcpToolName(serverId: string, name: string): string {
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
   return ('mcp_' + serverId.slice(0, 16) + '_' + name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28) + '_' + (hash >>> 0).toString(16)).slice(0, 64);
 }
-export async function prepareExtensions(input: { scopeId: string; workspaceRoot: string; readRoots: string[]; outputRoots: string[]; readOnly: boolean; permissionMode?: PermissionMode; sessionId?: string | null }, signal?: AbortSignal): Promise<PreparedExtensions> {
+export async function prepareExtensions(input: { scopeId: string; workspaceRoot: string; readOnly: boolean; permissionMode?: PermissionMode; sessionId?: string | null }, signal?: AbortSignal): Promise<PreparedExtensions> {
   const settings = await getRuntimeSettings();
   try {
     await extensionRequest({ ...input, operation: 'scope.open' }, signal);

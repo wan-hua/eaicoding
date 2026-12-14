@@ -36,7 +36,7 @@ mod window_effects;
 mod window_xml;
 mod workspace;
 
-use agent_context::collect_workspace_instructions;
+use agent_context::prepare_agent_context;
 use crypto::{decrypt_secret, encrypt_secret};
 use eagent_tools::detect_eagent_tools;
 use easy_language_sdk::{probe_easy_language_env, scan_easy_language_env};
@@ -90,6 +90,7 @@ pub fn run() {
                 desktop_menu::show_caption_menu,
                 desktop_menu::exit_application,
                 desktop_menu::check_application_update,
+                desktop_menu::application_build_info,
                 export_efile_to_ecode,
                 summarize_ecode_project_for_agent,
                 generate_efile_from_ecode,
@@ -104,7 +105,7 @@ pub fn run() {
                 env_sync::sync_easy_language_env,
                 env_sync::easy_language_sync_status,
                 env_sync::reset_bundled_eroot,
-                collect_workspace_instructions,
+                prepare_agent_context,
                 support_library::inspect_support_library,
                 project_snapshot::snapshot_project,
                 project_snapshot::read_project_snapshot,

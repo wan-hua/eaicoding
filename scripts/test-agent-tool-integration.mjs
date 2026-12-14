@@ -164,12 +164,16 @@ async function fixture(run, { commandsEnabled = true, readOnly = false } = {}) {
   env.invoke = async (command, args) => {
     env.calls.push({ command, args: copy(args) });
     const request = args?.request;
+    const contextProbe = { root: '', root_source: 'missing', exists: false, is_compile_ready: false, tools: [], lib_dir: '', ecom_dir: '', static_lib_dir: '', support_library_files: 0, module_files: 0, warnings: [] };
     if (command === 'agent_runtime_settings') return copy(env.config);
     if (command === 'agent_runtime_request') {
+      if (args.input?.operation === 'scope.command.open') return { commandId: 'fixture-context-command' };
       const controller = new AbortController(); if (args.requestId) controllers.set(args.requestId, controller);
       try { return await runtime.operate({ ...args.input, signal: controller.signal }, env.config); }
       finally { if (args.requestId) controllers.delete(args.requestId); }
     }
+    if (command === 'prepare_agent_context') return { instructions: { files: [], oversized: [], notes: [] }, probe: contextProbe };
+    if (command === 'probe_easy_language_env') return contextProbe;
     if (command === 'cancel_agent_task') { controllers.get(args.requestId)?.abort(); return; }
     if (command === 'session_history_checkpoint') return { checkpointId: 'checkpoint-' + ++env.checkpointSequence };
     if (command === 'session_history_seal') return;
@@ -192,7 +196,7 @@ async function fixture(run, { commandsEnabled = true, readOnly = false } = {}) {
     session.messages.push({ id: 'first-message', role: 'user', content: 'fixture', timestamp: 1, historyCheckpointId: history.checkpointId });
     const openScope = async (scopeId, options = {}) => {
       scopes.add(scopeId);
-      const prepared = await api.prepareExtensions({ scopeId, workspaceRoot, readRoots: [], outputRoots: [], readOnly, permissionMode: readOnly ? 'read-only' : 'danger-full-access', sessionId: session.id, ...options });
+      const prepared = await api.prepareExtensions({ scopeId, workspaceRoot, readOnly, permissionMode: readOnly ? 'read-only' : 'danger-full-access', sessionId: session.id, ...options });
       return { scopeId, sessionId: session.id, userInput: 'integration request', allowDialog: false, workspaceRoot, permissionMode: readOnly ? 'read-only' : 'danger-full-access', readOnly, extensionTools: prepared.tools };
     };
     const ctx = await openScope('scope-main'); let toolSequence = 0;

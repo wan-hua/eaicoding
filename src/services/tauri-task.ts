@@ -8,7 +8,7 @@ const AGENT_PERMISSION_COMMANDS = new Set([
   "list_workspace_directory",
   "scan_easy_language_env",
   "probe_easy_language_env",
-  "collect_workspace_instructions",
+  "prepare_agent_context",
   "search_jingyi_module_rust",
   "parse_efile",
   "inspect_support_library",

@@ -121,7 +121,9 @@ pub async fn write_text_file(
         }
         Err(error) => return Err(format!("read_current_failed:{}", error)),
     };
-    write_text_file_inner(file_path, content, encoding, baseline, _lock.clone()).await
+    let (result, _) =
+        write_text_file_inner(file_path, content, encoding, baseline, _lock.clone()).await?;
+    Ok(result)
 }
 
 struct TemporaryWritePath(PathBuf);
@@ -193,6 +195,7 @@ pub(crate) fn atomic_write_bytes_checked(
     before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     atomic_write_bytes_checked_inner(path, bytes, expected_hash, None, "", before_commit)
+        .map(|_| ())
 }
 
 pub(crate) fn atomic_write_bytes_checked_with_limit(
@@ -211,6 +214,24 @@ pub(crate) fn atomic_write_bytes_checked_with_limit(
         limit_error_prefix,
         before_commit,
     )
+    .map(|_| ())
+}
+
+fn atomic_write_bytes_checked_with_limit_and_hash(
+    path: &Path,
+    bytes: &[u8],
+    expected_hash: Option<&str>,
+    max_bytes: u64,
+    limit_error_prefix: &str,
+) -> Result<String, String> {
+    atomic_write_bytes_checked_inner(
+        path,
+        bytes,
+        expected_hash,
+        Some(max_bytes),
+        limit_error_prefix,
+        || Ok(()),
+    )
 }
 
 fn atomic_write_bytes_checked_inner(
@@ -220,7 +241,7 @@ fn atomic_write_bytes_checked_inner(
     max_bytes: Option<u64>,
     limit_error_prefix: &str,
     before_commit: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use std::io::Write;
     if let Some(limit) = max_bytes {
         if bytes.len() as u64 > limit {
@@ -300,10 +321,11 @@ fn atomic_write_bytes_checked_inner(
         Some(limit) => read_file_bounded(path, limit, limit_error_prefix, "write_readback_failed")?,
         None => std::fs::read(path).map_err(|error| format!("write_readback_failed:{error}"))?,
     };
-    if code_hash(&readback) != code_hash(bytes) {
+    let written_hash = code_hash(bytes);
+    if code_hash(&readback) != written_hash {
         return Err("write_readback_mismatch: 写入后文件已变化".into());
     }
-    Ok(())
+    Ok(written_hash)
 }
 
 fn size_limit_error(prefix: &str, limit: u64, actual: u64) -> String {
@@ -337,7 +359,7 @@ async fn write_text_file_inner(
     encoding: Option<String>,
     baseline: Option<Vec<u8>>,
     write_lock: std::sync::Arc<tokio::sync::MutexGuard<'static, ()>>,
-) -> Result<WriteTextResult, String> {
+) -> Result<(WriteTextResult, String), String> {
     let path = PathBuf::from(&file_path);
     if content.len() as u64 > MAX_SOURCE_BYTES {
         return Err(oversized_source_error(content.len() as u64));
@@ -387,25 +409,27 @@ async fn write_text_file_inner(
     let target = path.clone();
     // Keep the complete staging/commit/cleanup sequence in one blocking task so dropping the
     // caller future cannot strand a partial target or a temporary file between async writes.
-    tokio::task::spawn_blocking(move || {
+    let written_hash = tokio::task::spawn_blocking(move || {
         let _lock = write_lock;
-        atomic_write_bytes_checked_with_limit(
+        atomic_write_bytes_checked_with_limit_and_hash(
             &target,
             &bytes,
             expected_hash.as_deref(),
             MAX_SOURCE_BYTES,
             "文件过大",
-            || Ok(()),
         )
     })
     .await
     .map_err(|error| format!("write_task_failed:{error}"))??;
 
-    Ok(WriteTextResult {
-        path: path.to_string_lossy().to_string(),
-        bytes: byte_count,
-        source_change,
-    })
+    Ok((
+        WriteTextResult {
+            path: path.to_string_lossy().to_string(),
+            bytes: byte_count,
+            source_change,
+        },
+        written_hash,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -459,9 +483,14 @@ pub async fn read_text_file_for_agent(
 
         let raw = read_source_bytes(&path).await?;
         let byte_count = raw.len();
-        let hash = code_hash(&raw);
-        let (content, detected_encoding) = decode_source(&raw);
-        let page = source_page(&content, max_chars, start_char, start_line, max_lines)?;
+        let (hash, page, detected_encoding) = tokio::task::spawn_blocking(move || {
+            let hash = code_hash(&raw);
+            let (content, detected_encoding) = decode_source(&raw);
+            let page = source_page(&content, max_chars, start_char, start_line, max_lines)?;
+            Ok::<_, String>((hash, page, detected_encoding))
+        })
+        .await
+        .map_err(|error| format!("读取任务失败：{error}"))??;
 
         Ok(ReadFileResult {
             path: path.to_string_lossy().to_string(),
@@ -499,8 +528,7 @@ fn source_page(
     start_line: Option<usize>,
     max_lines: Option<usize>,
 ) -> Result<SourcePage, String> {
-    let chars: Vec<char> = source.chars().collect();
-    let total_chars = chars.len();
+    let total_chars = source.chars().count();
     let start = if let Some(offset) = start_char {
         offset
     } else {
@@ -511,41 +539,54 @@ fn source_page(
         if wanted == 1 {
             0
         } else {
-            chars
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c == '\n')
+            source
+                .match_indices('\n')
                 .nth(wanted - 2)
-                .map(|(i, _)| i + 1)
+                .map(|(byte, _)| source[..byte].chars().count() + 1)
                 .ok_or("start_line 超出文件范围")?
         }
     };
     if start > total_chars {
         return Err("start_char 超出文件范围".into());
     }
-    let mut end = start
+    let requested_end = start
         .saturating_add(max_chars.unwrap_or(12000).clamp(1, 8_000_000))
         .min(total_chars);
+    let start_byte = source
+        .char_indices()
+        .nth(start)
+        .map(|(byte, _)| byte)
+        .unwrap_or(source.len());
+    let mut end_byte = source
+        .char_indices()
+        .nth(requested_end)
+        .map(|(byte, _)| byte)
+        .unwrap_or(source.len());
+    let mut end = requested_end;
     if let Some(lines) = max_lines {
         if lines == 0 {
             return Err("max_lines 必须大于 0".into());
         }
-        if let Some((i, _)) = chars[start..end]
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c == '\n')
+        if let Some((byte, _)) = source[start_byte..end_byte]
+            .match_indices('\n')
             .nth(lines - 1)
         {
-            end = start + i + 1;
+            end_byte = start_byte + byte + 1;
+            end = start + source[start_byte..end_byte].chars().count();
         }
     }
+    let start_line = 1 + source[..start_byte]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    let total_lines = 1 + source.bytes().filter(|byte| *byte == b'\n').count();
     Ok(SourcePage {
-        content: chars[start..end].iter().collect(),
+        content: source[start_byte..end_byte].to_string(),
         start_char: start,
         returned_chars: end - start,
         total_chars,
-        start_line: 1 + chars[..start].iter().filter(|c| **c == '\n').count(),
-        total_lines: 1 + chars.iter().filter(|c| **c == '\n').count(),
+        start_line,
+        total_lines,
         next_start_char: (end < total_chars).then_some(end),
     })
 }
@@ -618,7 +659,7 @@ pub async fn apply_text_patch_for_agent(
     let (source, detected_encoding) = decode_source(&raw);
     let content = replace_unique(&source, &search, &replace)?;
     let changed = content != source;
-    let written = write_text_file_inner(
+    let (written, updated_hash) = write_text_file_inner(
         file_path,
         content,
         encoding.or(Some(detected_encoding)),
@@ -626,15 +667,12 @@ pub async fn apply_text_patch_for_agent(
         _lock.clone(),
     )
     .await?;
-    let updated = read_source_bytes(Path::new(&written.path))
-        .await
-        .map_err(|error| format!("write_readback_failed:{error}"))?;
     Ok(TextPatchResult {
         path: written.path,
         changed,
         replacements: 1,
         bytes: written.bytes,
-        code_hash: code_hash(&updated),
+        code_hash: updated_hash,
         source_change: written.source_change,
     })
 }
@@ -771,6 +809,7 @@ mod source_tests {
             )
             .await
             .unwrap();
+            assert_eq!(edited.code_hash, code_hash(&std::fs::read(&path).unwrap()));
             let change = edited.source_change.unwrap();
             assert_eq!(change.before.as_deref(), Some("首行\r\n目标 ＝ 1\r\n"));
             assert_eq!(change.after, "首行\r\n目标 ＝ 2\r\n");
