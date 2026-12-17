@@ -19,6 +19,7 @@ await mkdir(workspace); await mkdir(outside);
 const runtime = new AgentRuntime();
 const config = { skillDirectories: [], disabledSkills: [], commandsEnabled: true, allowedExecutables: [process.execPath], mcpServers: [], idleTimeoutSeconds: 120 };
 const operate = input => runtime.operate(input, config);
+const clearTauriMocks = () => { if (typeof globalThis.window === 'object') clearMocks(); };
 const open = (scopeId, permissionMode) => operate({ operation: 'scope.open', scopeId, workspaceRoot: workspace, readOnly: false, permissionMode });
 let server, transport, web;
 try {
@@ -121,7 +122,7 @@ try {
     const beforeSwitch = calls.length;
     await api.setSessionPermissionMode(prepareSession, 'read-only');
     assert.equal(calls.length, beforeSwitch, scenario + ' must remove the UI activeScopes registration');
-    clearMocks();
+    clearTauriMocks();
   }
   api.useChatStore.getState().deleteSession(prepareSession);
   const abortedOpen = new AbortController(); abortedOpen.abort();
@@ -335,11 +336,11 @@ try {
     if (allow) assert.equal(await readFile(target, 'utf8'), 'scope-less reviewed source'); else await assert.rejects(readFile(target), /ENOENT/);
   }
   console.log('PASS unified source opt-in and scope confirmation: one question per call, exact source context, refusal writes zero, full access with or without scope still asks');
-  clearMocks();
+  clearTauriMocks();
   assert(events.includes('scope.call.approve'));
   console.log('PASS session permissions complete; fixtures and children stay inside project .tmp');
 } finally {
-  clearMocks(); await runtime.close();
+  clearTauriMocks(); await runtime.close();
   if (transport) await transport.close();
   if (web) await new Promise(resolve => web.close(resolve));
   await rm(temp, { recursive: true, force: true });
