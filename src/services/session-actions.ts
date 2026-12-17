@@ -1,6 +1,7 @@
 import { claimWorkspaceDeletion, useChatStore, workspacePathKey } from '@/stores/chat';
 import { flushChatStorage } from '@/stores/chat-storage';
 import { claimSessionActivity } from '@/services/agent/session-activity';
+import { clearToolOutputs } from '@/services/agent/tool-output-store';
 import { deleteSessionHistory, deleteWorkspaceHistory, preflightWorkspaceHistoryDeletion } from '@/services/session-history';
 import { stopGoalContinuation } from '@/services/workflow/session';
 import { getDefaultWorkspace } from '@/services/default-workspace';
@@ -24,6 +25,9 @@ async function withIdleSessions(sessionIds: string[], action: () => Promise<void
     await action();
   } finally { for (const release of releases.reverse()) release(); }
 }
+
+// shortcut: retry IDs stay process-local; persist a cleanup queue if crash recovery is required.
+const pendingWorkspaceOutputCleanup = new Map<string, Set<string>>();
 
 /** Archive changes visibility while keeping messages and rollback history. */
 export async function archiveSession(sessionId: string): Promise<void> {
@@ -50,6 +54,7 @@ export async function deleteSessionPermanently(sessionId: string): Promise<void>
     await deleteSessionHistory(sessionId);
     useChatStore.getState().deleteSession(sessionId);
     await flushChatStorage();
+    await clearToolOutputs(sessionId);
   }, true);
 }
 
@@ -64,7 +69,10 @@ export async function deleteWorkspacePermanently(workspacePath: string): Promise
     const sessionIds = useChatStore.getState().sessions
       .filter(session => workspacePathKey(session.workspacePath ?? defaultWorkspace) === key)
       .map(session => session.id);
+    const outputIds = pendingWorkspaceOutputCleanup.get(key) ?? new Set<string>();
     await withIdleSessions(sessionIds, async () => {
+      for (const sessionId of sessionIds) outputIds.add(sessionId);
+      if (outputIds.size) pendingWorkspaceOutputCleanup.set(key, outputIds);
       useChatStore.setState({});
       await flushChatStorage();
       await preflightWorkspaceHistoryDeletion(workspacePath, sessionIds);
@@ -72,6 +80,8 @@ export async function deleteWorkspacePermanently(workspacePath: string): Promise
       await deleteWorkspaceHistory(workspacePath, sessionIds);
       useChatStore.getState().removeWorkspace(workspacePath, defaultWorkspace);
       await flushChatStorage();
+      await Promise.all([...outputIds].map(sessionId => clearToolOutputs(sessionId)));
+      pendingWorkspaceOutputCleanup.delete(key);
     }, true);
   } finally {
     releaseWorkspace();

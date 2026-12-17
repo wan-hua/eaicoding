@@ -135,6 +135,9 @@ fn validate_allowed_tools(requested: &[String], server: &Value) -> Result<(), St
     if requested.len() > MAX_TOOLS {
         return Err("MCP App 工具数超过限制".into());
     }
+    let has_explicit_allow_list = server["allowedTools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty());
     let configured_allowed: HashSet<&str> = server["allowedTools"]
         .as_array()
         .into_iter()
@@ -157,7 +160,7 @@ fn validate_allowed_tools(requested: &[String], server: &Value) -> Result<(), St
             return Err("MCP App 工具列表无效".into());
         }
         if !configured_read_only.contains(name.as_str())
-            || !configured_allowed.contains(name.as_str())
+            || (has_explicit_allow_list && !configured_allowed.contains(name.as_str()))
         {
             return Err(format!("MCP App 只能使用已授权的只读工具：{name}"));
         }
@@ -546,9 +549,12 @@ mod tests {
         let server =
             json!({"allowedTools":["read_diagnostics"],"readOnlyTools":["read_diagnostics"]});
         assert!(validate_allowed_tools(&["read_diagnostics".into()], &server).is_ok());
+        let empty_allow_list = json!({"allowedTools":[],"readOnlyTools":["read_diagnostics"]});
+        assert!(validate_allowed_tools(&["read_diagnostics".into()], &empty_allow_list).is_ok());
+        assert!(validate_allowed_tools(&["write_fix".into()], &empty_allow_list).is_err());
         assert!(validate_allowed_tools(
-            &["read_diagnostics".into()],
-            &json!({"allowedTools":[],"readOnlyTools":["read_diagnostics"]})
+            &["another_read_only".into()],
+            &json!({"allowedTools":["read_diagnostics"],"readOnlyTools":["read_diagnostics","another_read_only"]})
         )
         .is_err());
         assert!(validate_allowed_tools(&["write_fix".into()], &server).is_err());

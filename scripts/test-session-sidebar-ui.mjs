@@ -89,6 +89,7 @@ const entry = [
   "const { useChatStore: chat, workspacePathKey } = await import('./src/stores/chat');",
   "const { flushChatStorage, splitChatStorage } = await import('./src/stores/chat-storage');",
   "const { idbStorage } = await import('./src/lib/idb-storage');",
+  "const toolOutputs = await import('./src/services/agent/tool-output-store');",
   "const originalRemoveItem = idbStorage.removeItem;",
   "const storageFault = { key: null, remaining: 0, attempts: 0, failures: 0 };",
   "idbStorage.removeItem = async key => { if (key === storageFault.key) { storageFault.attempts++; if (storageFault.remaining > 0) { storageFault.remaining--; storageFault.failures++; throw new Error('IndexedDB 会话删除失败：请重试。'); } } return originalRemoveItem(key); };",
@@ -112,7 +113,7 @@ const entry = [
   "}",
   "function claim(sid, kind) { const release = claimSessionActivity(sid, kind); if (release) activity.set(sid, release); return Boolean(release); }",
   "function probe(sid, kind) { const release = claimSessionActivity(sid, kind); if (!release) return false; release(); return true; }",
-  "window.fixture = { chat, settings, idbStorage, actions, flushChatStorage, storageFault, failSessionRemovalOnce, reset, mount, claim, probe, sessionActivityKind, workspacePathKey, release: sid => { activity.get(sid)?.(); activity.delete(sid); }, releaseWorkspaceDelete: () => { window.__releaseWorkspaceDelete?.(); }, getSession: sid => chat.getState().sessions.find(session => session.id === sid) };",
+  "window.fixture = { chat, settings, idbStorage, toolOutputs, actions, flushChatStorage, storageFault, failSessionRemovalOnce, reset, mount, claim, probe, sessionActivityKind, workspacePathKey, release: sid => { activity.get(sid)?.(); activity.delete(sid); }, releaseWorkspaceDelete: () => { window.__releaseWorkspaceDelete?.(); }, getSession: sid => chat.getState().sessions.find(session => session.id === sid) };",
   "mount();",
 ].join('\n');
 
@@ -143,6 +144,8 @@ async function prepare(sessions = [], options = {}) {
 }
 // Hydration may materialize optional undefined fields; compare their persisted JSON representation.
 async function state(sid) { return page.evaluate(async sid => { const f = window.fixture; await f.flushChatStorage(); return JSON.parse(JSON.stringify({ session: f.getSession(sid) ?? null, sessions: f.chat.getState().sessions, workspaces: f.chat.getState().workspaces, activeSessionId: f.chat.getState().activeSessionId, storedSession: JSON.parse(await f.idbStorage.getItem('eaicoding-chat-session:' + sid) ?? 'null'), index: JSON.parse(await f.idbStorage.getItem('eaicoding-chat-index') ?? 'null'), activity: f.sessionActivityKind(sid) ?? null })); }, sid); }
+async function archiveOutput(sid, text = 'archived output') { return page.evaluate(({ sid, text }) => window.fixture.toolOutputs.archiveToolOutput(sid, 'delete-regression', { toolCallId: 'tool-' + sid, toolName: 'read_file', ok: true, content: { text }, durationMs: 1 }), { sid, text }); }
+async function hasOutput(sid, reference) { return page.evaluate(({ sid, reference }) => window.fixture.toolOutputs.verifyToolOutput(sid, reference), { sid, reference }); }
 async function openDelete(value) { await action(value, '删除').click(); await dialog().waitFor(); }
 async function waitDeleted(value) { await page.waitForFunction(sid => !window.fixture.getSession(sid), value.id); await dialog().waitFor({ state: 'detached' }); }
 async function waitArchived(value, archived = true) { await page.waitForFunction(({ sid, archived }) => (window.fixture.getSession(sid)?.archivedAt !== undefined) === archived, { sid: value.id, archived }); await row(value.id).waitFor({ state: 'detached' }); }
@@ -357,12 +360,14 @@ try {
     const second = session('alias-dot', '带点段路径', alias);
     const other = session('alias-survivor', '其他项目', otherWorkspace);
     await prepare([first, second, other]); native.workspaceData[alias] = { history: 'shared canonical repository' };
+    const firstOutput = await archiveOutput(first.id, 'first workspace output'); const secondOutput = await archiveOutput(second.id, 'second workspace output'); const otherOutput = await archiveOutput(other.id, 'other workspace output');
     const button = groupAtPath(alias).getByRole('button', { name: '删除工作区 project-one', exact: true });
     await button.click(); await workspaceDialog().waitFor();
     assert.match(await workspaceDialog().textContent(), /2 个会话/);
     await workspaceDialog().getByRole('button', { name: '确认删除工作区', exact: true }).click();
     await workspaceDialog().waitFor({ state: 'detached' });
     assert.equal((await state(first.id)).session, null); assert.equal((await state(second.id)).session, null);
+    assert.equal(await hasOutput(first.id, firstOutput), false); assert.equal(await hasOutput(second.id, secondOutput), false); assert.equal(await hasOutput(other.id, otherOutput), true);
     assert.deepEqual((await state(other.id)).workspaces, [otherWorkspace]);
     const preflight = native.commands.find(item => item.command === 'session_history_preflight_workspace_delete');
     const cleanup = native.commands.find(item => item.command === 'session_history_delete_workspace');
@@ -442,13 +447,13 @@ try {
   });
 
   await test('workspace IndexedDB removal failure can retry after live rows disappear', async () => {
-    const value = session('workspace-idb-failed'); await prepare([value]);
+    const value = session('workspace-idb-failed'); await prepare([value]); const output = await archiveOutput(value.id, 'retain until workspace deletion commits');
     await page.evaluate(sid => window.fixture.failSessionRemovalOnce(sid), value.id);
     await group('project-one').getByRole('button', { name: '删除工作区 project-one', exact: true }).click();
     await workspaceDialog().waitFor(); await workspaceDialog().getByRole('button', { name: '确认删除工作区', exact: true }).click();
-    await workspaceDialog().getByRole('alert').filter({ hasText: 'IndexedDB 会话删除失败' }).waitFor();
+    await workspaceDialog().getByRole('alert').filter({ hasText: 'IndexedDB 会话删除失败' }).waitFor(); assert.equal(await hasOutput(value.id, output), true);
     await workspaceDialog().getByRole('button', { name: '确认删除工作区', exact: true }).click();
-    await workspaceDialog().waitFor({ state: 'detached' }); await reloadFixture();
+    await workspaceDialog().waitFor({ state: 'detached' }); assert.equal(await hasOutput(value.id, output), false); await reloadFixture();
     const current = await state(value.id); assert.equal(current.session, null); assert.equal(current.storedSession, null); assert.deepEqual(current.workspaces, []);
   });
 
@@ -481,8 +486,9 @@ try {
 
   await test('archived list requires confirmation and permanently deletes only the selected history', async () => {
     const value = session('archived-delete', '归档列表删除', workspace, { archivedAt: 300 }); const survivor = session('survivor', '保留会话', otherWorkspace); await prepare([value, survivor], { activeSessionId: survivor.id }); const files = copy(native.files);
+    const deletedOutput = await archiveOutput(value.id, 'deleted session output'); const keptOutput = await archiveOutput(survivor.id, 'survivor output');
     await archivedFilter().click(); await openDelete(value); await cancel().click(); await dialog().waitFor({ state: 'detached' }); assertNoNativeDelete();
-    await openDelete(value); await confirm().click(); await waitDeleted(value); const deleted = await state(value.id); assert.equal(deleted.storedSession, null); assert.equal(deleted.activeSessionId, survivor.id); assert.deepEqual(deleted.workspaces, [workspace, otherWorkspace]);
+    await openDelete(value); await confirm().click(); await waitDeleted(value); assert.equal(await hasOutput(value.id, deletedOutput), false); assert.equal(await hasOutput(survivor.id, keptOutput), true); const deleted = await state(value.id); assert.equal(deleted.storedSession, null); assert.equal(deleted.activeSessionId, survivor.id); assert.deepEqual(deleted.workspaces, [workspace, otherWorkspace]);
     for (const histories of Object.values(native.histories)) { assert.equal(histories[value.id], undefined); if (histories[survivor.id]) assert.deepEqual(histories[survivor.id].session, survivor); }
     const retained = await state(survivor.id); assert.deepEqual(retained.session, survivor); assert.deepEqual(retained.storedSession, survivor);
     assert.equal(deleteCalls().length, 1); assert.deepEqual(deleteCalls()[0].before.session, value); assert.deepEqual(deleteCalls()[0].before.storedSession, value); assert.deepEqual(native.files, files);
@@ -490,10 +496,10 @@ try {
   });
 
   await test('native delete failure preserves durable conversation/history and shows a retryable alert', async () => {
-    const value = session('native-failure', '失败后重试'); await prepare([value]); const before = await state(value.id), histories = copy(native.histories), files = copy(native.files); native.deleteFailures = 1;
+    const value = session('native-failure', '失败后重试'); await prepare([value]); const before = await state(value.id), histories = copy(native.histories), files = copy(native.files); const output = await archiveOutput(value.id, 'retained until history deletion succeeds'); native.deleteFailures = 1;
     await openDelete(value); await confirm().click(); await dialog().getByRole('alert').filter({ hasText: '原生历史删除失败' }).waitFor(); assert(await confirm().isEnabled()); assert(await cancel().isEnabled());
-    assert.deepEqual(await state(value.id), before); assert.deepEqual(native.histories, histories); assert.equal(deleteCalls().length, 1);
-    await confirm().click(); await waitDeleted(value); assert.equal(deleteCalls().length, 2); assert.equal((await state(value.id)).storedSession, null); assert.deepEqual(native.files, files); assert.equal((await state(value.id)).activity, null);
+    assert.equal(await hasOutput(value.id, output), true); assert.deepEqual(await state(value.id), before); assert.deepEqual(native.histories, histories); assert.equal(deleteCalls().length, 1);
+    await confirm().click(); await waitDeleted(value); assert.equal(await hasOutput(value.id, output), false); assert.equal(deleteCalls().length, 2); assert.equal((await state(value.id)).storedSession, null); assert.deepEqual(native.files, files); assert.equal((await state(value.id)).activity, null);
   });
 
   await test('IndexedDB removal failure after native success retries a missing live session and never resurrects on reload', async () => {

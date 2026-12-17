@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +27,41 @@ interface RunProcessResult {
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const gbkDecoder = new TextDecoder("gbk");
 
+function terminateProcessTree(child: ChildProcess): Promise<void> {
+  if (!child.pid) {
+    child.kill();
+    return Promise.resolve();
+  }
+
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      child.kill("SIGKILL");
+    }
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallback);
+      killer.kill();
+      child.kill();
+      resolve();
+    };
+    const fallback = setTimeout(finish, 5_000);
+    killer.once("error", finish);
+    killer.once("close", finish);
+  });
+}
+
 function decodeBytes(bytes: Uint8Array): string {
   try {
     return utf8Decoder.decode(bytes);
@@ -44,6 +79,7 @@ async function runProcess(
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd,
+      detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -51,12 +87,12 @@ async function runProcess(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let finished = false;
+    let timedOut = false;
 
     const timeout = setTimeout(() => {
       if (finished) return;
-      finished = true;
-      child.kill();
-      reject(new Error(`process timed out after ${timeoutMs}ms: ${command}`));
+      timedOut = true;
+      void terminateProcessTree(child);
     }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
@@ -71,11 +107,20 @@ async function runProcess(
       if (finished) return;
       finished = true;
       clearTimeout(timeout);
-      resolve({
+      const result = {
         exitCode,
         stdout: decodeBytes(Buffer.concat(stdoutChunks)),
         stderr: decodeBytes(Buffer.concat(stderrChunks)),
-      });
+      };
+      if (timedOut) {
+        const output = [
+          result.stderr.trim() && `stderr:\n${result.stderr.trim()}`,
+          result.stdout.trim() && `stdout:\n${result.stdout.trim()}`,
+        ].filter(Boolean).join("\n");
+        reject(new Error(`process timed out after ${timeoutMs}ms: ${command}${output ? `\n${output}` : ""}`));
+      } else {
+        resolve(result);
+      }
     });
   });
 }
@@ -186,14 +231,57 @@ async function listFiles(root: string, limit: number): Promise<string[]> {
   return files;
 }
 
-async function readTextAuto(filePath: string, maxChars = 12_000, startChar = 0) {
+async function readTextAuto(
+  filePath: string,
+  maxChars = 12_000,
+  startChar?: number,
+  startLine?: number,
+  maxLines?: number,
+) {
   const bytes = await fs.readFile(filePath), chars = [...decodeBytes(bytes)];
-  const start = Math.max(0, startChar), end = Math.min(chars.length, start + maxChars);
+  let start = startChar ?? 0;
+  if (startChar === undefined && startLine !== undefined) {
+    if (!Number.isInteger(startLine) || startLine < 1) throw new Error("start_line 从 1 开始");
+    if (startLine > 1) {
+      let line = 1;
+      let found = false;
+      for (let index = 0; index < chars.length; index++) {
+        if (chars[index] === "\n" && ++line === startLine) {
+          start = index + 1;
+          found = true;
+          break;
+        }
+      }
+      if (!found) throw new Error("start_line 超出文件范围");
+    }
+  }
+  if (!Number.isInteger(start) || start < 0 || start > chars.length) throw new Error("start_char 超出文件范围");
+  if (!Number.isInteger(maxChars) || maxChars < 0) throw new Error("max_chars 无效");
+  const requestedEnd = Math.min(chars.length, start + Math.max(1, Math.min(maxChars, 8_000_000)));
+  let end = requestedEnd;
+  if (maxLines !== undefined) {
+    if (!Number.isInteger(maxLines) || maxLines < 1) throw new Error("max_lines 必须大于 0");
+    let line = 0;
+    for (let index = start; index < requestedEnd; index++) {
+      if (chars[index] === "\n" && ++line === maxLines) {
+        end = index + 1;
+        break;
+      }
+    }
+  }
+  let startActualLine = 1;
+  let totalLines = 1;
+  for (let index = 0; index < chars.length; index++) {
+    if (chars[index] === "\n") {
+      totalLines++;
+      if (index < start) startActualLine++;
+    }
+  }
   const content = chars.slice(start, end).join("");
-  return { path: filePath, content, encoding: "UTF-8/GBK", bytes: bytes.length, truncated: end < chars.length,
+  const nextStartChar = end < chars.length ? end : null;
+  return { path: filePath, content, encoding: "UTF-8/GBK", bytes: bytes.length, truncated: nextStartChar !== null,
     code_hash: createHash("sha256").update(bytes).digest("hex"), start_char: start, returned_chars: end - start, total_chars: chars.length,
-    start_line: chars.slice(0, start).join("").split(/\r?\n/).length, total_lines: chars.join("").split(/\r?\n/).length,
-    next_start_char: end < chars.length ? end : null, is_partial: start > 0 || end < chars.length };
+    start_line: startActualLine, total_lines: totalLines, next_start_char: nextStartChar, is_partial: start > 0 || nextStartChar !== null };
 }
 
 function relativeWinPath(root: string, filePath: string): string {
@@ -304,7 +392,7 @@ function collectLineCalls(line: string, calls: string[]): void {
 }
 
 async function summarizeEcodeSourceFile(ecodeDir: string, filePath: string) {
-  const text = (await readTextAuto(filePath, Number.MAX_SAFE_INTEGER)).content;
+  const text = decodeBytes(await fs.readFile(filePath));
   const lines = text.split(/\r?\n/);
   const supportLibraries: string[] = [];
   const assemblyVariables: string[] = [];
@@ -504,7 +592,13 @@ async function invokeBackend(
     const filePath = String(rawArgs.filePath ?? "");
     const maxChars =
       typeof rawArgs.maxChars === "number" ? rawArgs.maxChars : 12_000;
-    return readTextAuto(filePath, maxChars, typeof rawArgs.startChar === "number" ? rawArgs.startChar : 0);
+    return readTextAuto(
+      filePath,
+      maxChars,
+      typeof rawArgs.startChar === "number" ? rawArgs.startChar : undefined,
+      typeof rawArgs.startLine === "number" ? rawArgs.startLine : undefined,
+      typeof rawArgs.maxLines === "number" ? rawArgs.maxLines : undefined,
+    );
   }
 
   if (command === "write_text_file") {

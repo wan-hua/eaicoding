@@ -37,7 +37,7 @@ function listAppTools(tools: McpTool[], server: McpServerConfig): string[] {
   return tools
     .filter(tool => !isMcpModelOnlyTool(tool)
       && tool.readOnly
-      && server.allowedTools.includes(tool.name)
+      && (!server.allowedTools.length || server.allowedTools.includes(tool.name))
       && server.readOnlyTools.includes(tool.name))
     .map(tool => tool.name);
 }

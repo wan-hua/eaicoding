@@ -88,12 +88,12 @@ import './src/styles/mcp-apps.css';
 
 const resourceUri = 'ui://diagnostics/project.html';
 const tools = [
-  { name: 'analyze_project', description: 'Analyze project diagnostics', readOnly: true, inputSchema: { type: 'object', properties: {}, additionalProperties: false }, _meta: { ui: { resourceUri } } },
+  { name: 'analyze_project', description: 'Analyze project diagnostics', readOnly: false, inputSchema: { type: 'object', properties: {}, additionalProperties: false }, _meta: { ui: { resourceUri } } },
   { name: 'read_diagnostics', description: 'Read diagnostics', readOnly: true, inputSchema: { type: 'object', properties: { project: { type: 'string' } }, required: ['project'], additionalProperties: false } },
   { name: 'write_fix', description: 'Write a project fix', readOnly: false, inputSchema: { type: 'object', properties: { project: { type: 'string' } }, required: ['project'], additionalProperties: false } },
 ];
 const config = { skillDirectories: [], disabledSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: [], idleTimeoutSeconds: 600,
-  mcpServers: [{ id: 'diagnostics', name: '工程诊断', enabled: true, transport: 'http', command: '', args: [], env: {}, url: 'https://fixture.invalid/mcp', headers: {}, allowedTools: ['analyze_project', 'read_diagnostics', 'write_fix'], readOnlyTools: ['analyze_project', 'read_diagnostics'] }] };
+  mcpServers: [{ id: 'diagnostics', name: '工程诊断', enabled: true, transport: 'http', command: '', args: [], env: {}, url: 'https://fixture.invalid/mcp', headers: {}, allowedTools: [], readOnlyTools: ['read_diagnostics'] }] };
 const calls = [];
 mockIPC(async (command, args) => {
   calls.push({ command, args: structuredClone(args ?? {}) });
@@ -290,7 +290,6 @@ try {
           toolInput: { arguments: { project: 'fixture' } },
           toolResult: { content: [{ type: 'text', text: '2 diagnostics found' }] },
           tools: [
-            { name: 'analyze_project', description: 'Analyze project', inputSchema: { type: 'object', properties: {} } },
             { name: 'read_diagnostics', description: 'Read diagnostics', inputSchema: { type: 'object', properties: { project: { type: 'string' } } } },
           ],
         };
@@ -339,6 +338,7 @@ try {
   assert.match(frameData.initialResult, /2 diagnostics found/);
   assert.match(frameData.tools, /read_diagnostics/);
   assert.doesNotMatch(frameData.tools, /write_fix/);
+  assert.deepEqual(JSON.parse(frameData.tools).map(tool => tool.name), ['read_diagnostics']);
   assert.deepEqual(externalRequests, []);
   assert.equal(nativeCalls.filter(item => item.command === 'mcp_app_init').length, 1);
   assert.deepEqual(nativeCalls.filter(item => item.command === 'mcp_app_call').map(item => item.args.name), ['read_diagnostics', 'write_fix']);
@@ -350,6 +350,8 @@ try {
   await mainPage.evaluate(label => window.fixture.windows[label].emit('tauri://destroyed'), windowLabel);
   const mainCalls = await mainPage.evaluate(() => window.fixture.calls);
   const permissionEvents = await mainPage.evaluate(() => window.fixture.permissionEvents);
+  const registerCall = mainCalls.find(item => item.command === 'mcp_app_register');
+  assert.deepEqual(registerCall?.args.allowedTools, ['read_diagnostics'], 'empty allow-list should still register only configured read-only tools');
   assert.equal(mainCalls.filter(item => item.command === 'mcp_app_register').length, 1);
   assert.equal(mainCalls.some(item => item.command === 'mcp_app_release'), false, 'successful child windows are released by the native destroy hook');
   const registeredScope = permissionEvents.find(item => item.type === 'register');
