@@ -25,7 +25,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             "tray-quit" => {
                 show_main_window(app);
                 let _ = app.emit_to("main", "caption-menu-action", "exit");
-            },
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

@@ -4,20 +4,70 @@ import { nanoid } from "nanoid";
 import type { AgentTrace, ChatMessage, ChatSession } from "@/types/llm";
 import { useSettingsStore } from "@/stores/settings";
 import { splitChatJsonStorage } from "@/stores/chat-storage";
+import { peekDefaultWorkspace } from "@/services/default-workspace";
 import { deriveSessionTitle, shouldReplaceSessionTitle } from "@/lib/session-title";
+
+/** Windows spellings can share one native history repository. POSIX paths stay case-sensitive. */
+export function workspacePathKey(path: string): string {
+  const separator = String.fromCharCode(92);
+  const windows = /^[a-z]:/i.test(path) || path.startsWith(separator.repeat(2)) || path.startsWith('//');
+  let normalized = windows ? path.split(separator).join('/') : path;
+  if (normalized.toLowerCase().startsWith('//?/unc/')) normalized = '//' + normalized.slice(8);
+  else if (normalized.startsWith('//?/')) normalized = normalized.slice(4);
+  let prefix = '';
+  if (windows) {
+    if (normalized.startsWith('//')) prefix = '//';
+    else if (normalized.length >= 3 && normalized[1] === ':' && normalized[2] === '/') prefix = normalized.slice(0, 3);
+  } else if (normalized.startsWith('/')) prefix = '/';
+  const parts = normalized.slice(prefix.length).split('/');
+  const resolved: string[] = [];
+  const minimumParts = windows && prefix === '//' ? 2 : 0;
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..' && prefix) {
+      if (resolved.length > minimumParts) resolved.pop();
+      continue;
+    }
+    resolved.push(part);
+  }
+  normalized = prefix + resolved.join('/');
+  while (normalized.length > prefix.length && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  return windows ? normalized.toLowerCase() : normalized || '/';
+}
+
+const deletingWorkspaceKeys = new Set<string>();
+
+export function claimWorkspaceDeletion(path: string): (() => void) | null {
+  if (!path.trim()) return null;
+  const key = workspacePathKey(path);
+  if (!key || deletingWorkspaceKeys.has(key)) return null;
+  deletingWorkspaceKeys.add(key);
+  return () => { deletingWorkspaceKeys.delete(key); };
+}
+
+export function isWorkspaceDeletionInProgress(path: string): boolean {
+  return deletingWorkspaceKeys.has(workspacePathKey(path));
+}
+
+function assertWorkspaceIsAvailable(path: string): void {
+  if (isWorkspaceDeletionInProgress(path)) {
+    throw new Error('工作区正在删除，请等待删除完成后再创建任务。');
+  }
+}
 
 interface ChatState {
   sessions: ChatSession[];
   workspaces: string[];
   activeSessionId: string | null;
 
-  createSession: (title?: string) => string;
+  createSession: (title?: string, workspacePath?: string) => string;
   deleteSession: (id: string) => void;
   archiveSession: (id: string) => void;
   unarchiveSession: (id: string) => void;
   replaceSession: (sessionId: string, snapshot: ChatSession) => boolean;
   renameSession: (id: string, title: string) => void;
   registerWorkspace: (path: string) => void;
+  removeWorkspace: (path: string, defaultWorkspace: string) => void;
   setWorkspace: (id: string, path: string) => void;
   updateSession: (id: string, patch: Partial<Pick<ChatSession, "permissionMode" | "workflow" | "timeline">>) => void;
   setActiveSession: (id: string) => void;
@@ -37,12 +87,16 @@ export const useChatStore = create<ChatState>()(
       workspaces: [],
       activeSessionId: null,
 
-      createSession: (title = "新编程任务") => {
+      createSession: (title = "新编程任务", workspacePath) => {
+        const selectedWorkspace = workspacePath?.trim() ? workspacePath : undefined;
+        const effectiveWorkspace = selectedWorkspace ?? peekDefaultWorkspace();
+        if (effectiveWorkspace) assertWorkspaceIsAvailable(effectiveWorkspace);
         const id = nanoid();
         const now = Date.now();
         const session: ChatSession = {
           id,
           title,
+          ...(selectedWorkspace ? { workspacePath: selectedWorkspace } : {}),
           messages: [],
           permissionMode: useSettingsStore.getState().defaultPermissionMode,
           createdAt: now,
@@ -53,6 +107,8 @@ export const useChatStore = create<ChatState>()(
             session,
             ...s.sessions,
           ],
+          workspaces: selectedWorkspace && !s.workspaces.includes(selectedWorkspace)
+            ? [...s.workspaces, selectedWorkspace] : s.workspaces,
           activeSessionId: id,
         }));
         return id;
@@ -111,13 +167,24 @@ export const useChatStore = create<ChatState>()(
         ? { activeSessionId: id } : s),
       registerWorkspace: (path) => {
         if (!path.trim()) return;
+        assertWorkspaceIsAvailable(path);
         set((s) => s.workspaces.includes(path) ? s : { workspaces: [...s.workspaces, path] });
       },
-      setWorkspace: (id, path) => set(s => ({
-        sessions: s.sessions.map(session => session.id === id
-          ? { ...session, workspacePath: path, updatedAt: Date.now() } : session),
-        workspaces: path.trim() && !s.workspaces.includes(path) ? [...s.workspaces, path] : s.workspaces,
-      })),
+      removeWorkspace: (path, defaultWorkspace) => set((s) => {
+        const key = workspacePathKey(path);
+        const sessions = s.sessions.filter(session => workspacePathKey(session.workspacePath ?? defaultWorkspace) !== key);
+        return { sessions, workspaces: s.workspaces.filter(workspace => workspacePathKey(workspace) !== key),
+          activeSessionId: s.activeSessionId === null || sessions.some(session => session.id === s.activeSessionId)
+            ? s.activeSessionId : sessions.find(session => session.archivedAt === undefined)?.id ?? null };
+      }),
+      setWorkspace: (id, path) => {
+        if (path.trim()) assertWorkspaceIsAvailable(path);
+        set(s => ({
+          sessions: s.sessions.map(session => session.id === id
+            ? { ...session, workspacePath: path, updatedAt: Date.now() } : session),
+          workspaces: path.trim() && !s.workspaces.includes(path) ? [...s.workspaces, path] : s.workspaces,
+        }));
+      },
 
       updateSession: (id, patch) => set(state => ({ sessions: state.sessions.map(session => session.id === id
         ? { ...session, ...patch, updatedAt: Date.now() } : session) })),

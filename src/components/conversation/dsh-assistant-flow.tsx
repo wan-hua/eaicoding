@@ -8,7 +8,7 @@
  */
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Brain, CaretDown, CaretUp, Code, FileText, Globe, ListChecks, MagnifyingGlass, PencilSimple, Question, Terminal } from '@phosphor-icons/react';
-import type { ChatMessage, ToolCall, ToolResult } from '@/types/llm';
+import type { ChatMessage, SubagentSnapshot, ToolCall, ToolResult } from '@/types/llm';
 import { SubagentPanel } from '@/components/subagent-panel';
 import { assistantFlowNodes, groupAssistantFlow, type AssistantFlowEntry, type ProcessMember } from './assistant-flow-model';
 import { reasoningText } from './reasoning-text';
@@ -18,7 +18,8 @@ import './dsh-assistant-flow.css';
 export interface DshAssistantFlowProps {
   message: ChatMessage;
   renderTool: (call: ToolCall, result: ToolResult | null, running: boolean, active: boolean) => ReactNode;
-  renderMarkdown: (text: string) => ReactNode;
+  renderMarkdown: (text: string, streaming?: boolean) => ReactNode;
+  onRecoverSubagent?: (agent: SubagentSnapshot) => void;
 }
 type ProcessEntry = Extract<AssistantFlowEntry, { kind: 'process' }>;
 type Activity = 'thinking' | 'read' | 'search' | 'edit' | 'commands' | 'web' | 'plan' | 'questions' | 'tools';
@@ -119,7 +120,7 @@ const ReasoningRow = memo(function ReasoningRow({ text: rawText, running, genera
       {expanded ? <CaretUp size={12} aria-hidden="true" /> : <CaretDown size={12} aria-hidden="true" />}
       {running && <span className="dsh-visually-hidden">正在思考</span>}
     </button>
-    <div id={bodyId} className="dsh-reasoning-body" hidden={!expanded}>{(mounted || expanded) && renderMarkdown(text)}</div>
+    <div id={bodyId} className="dsh-reasoning-body" hidden={!expanded}>{(mounted || expanded) && renderMarkdown(text, running)}</div>
   </div>;
 });
 
@@ -168,16 +169,16 @@ const ProcessGroup = memo(function ProcessGroup({ entry, generation, streaming, 
 });
 
 /** DSH's ordered process/reply seats over the host's persisted and streaming ChatMessage. */
-export const DshAssistantFlow = memo(function DshAssistantFlow({ message, renderTool, renderMarkdown }: DshAssistantFlowProps) {
+export const DshAssistantFlow = memo(function DshAssistantFlow({ message, renderTool, renderMarkdown, onRecoverSubagent }: DshAssistantFlowProps) {
   const streaming = Boolean(message.isStreaming);
   const generation = `${message.id}:${streaming ? 'live' : 'settled'}`;
   const entries = useMemo(() => groupAssistantFlow(assistantFlowNodes(message), streaming), [message, streaming]);
   return <div className="dsh-assistant-flow" data-streaming={streaming || undefined}>
     {entries.map(entry => entry.kind === 'process' ? <ProcessGroup key={entry.key} entry={entry} generation={generation} streaming={streaming} renderTool={renderTool} renderMarkdown={renderMarkdown} /> :
       <div key={entry.key} className="assistant-response dsh-assistant-response" data-chat-flow-key={entry.key} data-chat-step={entry.node.step}>
-        {entry.node.text && renderMarkdown(entry.node.text)}
+        {entry.node.text && renderMarkdown(entry.node.text, entry.node.streaming)}
         {entry.node.streaming && <div className="assistant-activity" role="status" aria-label={entry.node.text ? '正在生成回复' : '正在思考'}><span className="assistant-activity-dot" />{!entry.node.text && '正在思考'}</div>}
       </div>)}
-    <SubagentPanel subagents={message.agentTrace?.subagents} />
+    <SubagentPanel subagents={message.agentTrace?.subagents} onRecover={onRecoverSubagent} />
   </div>;
 });

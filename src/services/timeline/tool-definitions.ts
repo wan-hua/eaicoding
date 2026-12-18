@@ -49,14 +49,14 @@ export const timelineToolDescriptions = [
   },
   {
     name: 'timeline_read',
-    description: 'Read a saved-state snapshot of the selected plan, its discussions, and up to three recent reports; this does not wait for changes. Filter by task for details or status for a short leaf list. Read a report or discussion by ID with report or annotation alone. Omit unused filters and repeat only after a relevant change.',
+    description: 'Read saved Timeline state without waiting for changes. Use exactly one query mode: omit filters for an overview; use task with optional tree for task details; use status with optional tree and limit, or limit with optional tree, for a leaf list; use only annotation for one discussion; or use only report for one report. Never combine annotation or report with any other argument. Never combine task with status or limit. Repeat only after a relevant change.',
     parameters: { properties: {
-      tree: { description: 'Optional existing tree ID to inspect without selecting it.' },
-      task: { description: 'Task ID in that tree. Returns its details, metrics, and discussions alongside the plan and report overview.' },
-      report: { description: 'Inspect one saved report and its discussion. Copy its ID from timeline_read.' },
-      annotation: { description: 'Saved discussion or pause/continue request ID; use alone. Copy the full ID returned by Timeline.' },
-      status: { description: 'Leaf filter; unfinished includes pending, active, paused and blocked. Cannot combine with task.' },
-      limit: { description: 'Maximum leaves in a status query. Default 12. Used alone, filters to unfinished leaves.' },
+      tree: { description: 'Optional tree ID for an overview, task query, or status/limit leaf query. Omit with report or annotation.' },
+      task: { description: 'Task details mode. May be combined with tree only. Do not include status, limit, report, or annotation.' },
+      report: { description: 'Report lookup mode. Provide this field alone with the full report ID copied from Timeline.' },
+      annotation: { description: 'Discussion lookup mode. Provide this field alone with the full ID returned by Timeline.' },
+      status: { description: 'Status leaf-list mode. May be combined with tree and limit. Do not include task, report, or annotation.' },
+      limit: { description: 'Maximum leaves in a status query. May be combined with tree and optional status. By itself, selects unfinished leaves. Do not include task, report, or annotation.' },
     } },
   },
   {

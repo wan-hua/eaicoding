@@ -33,6 +33,20 @@ fn truncate(coverage: &mut ECodeCoverage, reason: &str) {
         coverage.truncation_reasons.push(reason.to_string());
     }
 }
+fn excluded_directory(name: Option<&str>) -> bool {
+    name.is_some_and(|name| {
+        [
+            ".git",
+            ".tmp",
+            ".cache",
+            ".codegraph",
+            "node_modules",
+            "target",
+        ]
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+    })
+}
 fn paths(
     root: &Path,
     directory: &Path,
@@ -93,10 +107,7 @@ fn paths(
             continue;
         }
         if kind.is_dir() {
-            if matches!(
-                entry.file_name().to_str(),
-                Some(".git" | ".tmp" | ".cache" | ".codegraph" | "node_modules" | "target")
-            ) {
+            if excluded_directory(entry.file_name().to_str()) {
                 continue;
             }
             paths(root, &path, result, coverage, depth + 1);
@@ -173,6 +184,22 @@ fn file_kind(root: &Path, path: &Path) -> &'static str {
         "resource"
     }
 }
+
+/// Match the source-path classification used by the project map before an
+/// internal Agent source read is allowed.
+pub(crate) fn is_readable_source_path(root: &Path, path: &Path, include_modules: bool) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let components: Vec<_> = relative.components().collect();
+    !components
+        .iter()
+        .take(components.len().saturating_sub(1))
+        .any(|component| excluded_directory(component.as_os_str().to_str()))
+        && file_kind(root, path) == "source"
+        && (include_modules || !module_path(root, path))
+}
+
 fn source_kind(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let special = name
@@ -698,6 +725,27 @@ mod tests {
     }
 
     #[test]
+    fn source_discovery_skips_case_variants_of_excluded_directories() {
+        let root = fixture();
+        let git_source = root.join(".GIT/src/hidden.e.txt");
+        let target_source = root.join("Target/src/hidden.e.txt");
+        fs::create_dir_all(git_source.parent().unwrap()).unwrap();
+        fs::create_dir_all(target_source.parent().unwrap()).unwrap();
+        fs::write(&git_source, ".子程序 HiddenGit").unwrap();
+        fs::write(&target_source, ".子程序 HiddenTarget").unwrap();
+
+        let result = summarize(&root, false, Some(0)).unwrap();
+        assert_eq!(result.source_file_count, 0);
+        assert!(!result
+            .project_files
+            .iter()
+            .any(|file| file.path == git_source.to_string_lossy()
+                || file.path == target_source.to_string_lossy()));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn epackager_bom_sources_xml_modules_and_resources_keep_complete_coverage() {
         let root = epackager_fixture();
         let limited = summarize(&root, false, Some(1)).unwrap();
@@ -801,8 +849,8 @@ mod tests {
             .iter()
             .find(|window| window.content["name"] == "_启动窗口")
             .unwrap();
-        assert_eq!(window.content["node_count"], 607);
-        assert_eq!(window.content["control_count"], 600);
+        assert_eq!(window.content["node_count"], 572);
+        assert_eq!(window.content["control_count"], 565);
         assert_eq!(window.content["menu_count"], 7);
         assert!(window.content["event_count"].as_u64().unwrap() > 150);
         assert!(window.content.to_string().len() < 1_000_000);
@@ -815,6 +863,36 @@ mod tests {
         let modules = summarize(&root, true, Some(0)).unwrap();
         assert!(modules.coverage.as_ref().unwrap().complete);
         assert_eq!(modules.source_index.len(), 23);
+        export_real_sample_map(&modules);
+    }
+
+    #[test]
+    #[ignore = "requires EAGENT_EPACKAGER_PROGRAM_SAMPLE pointing to an unpacked .e project"]
+    fn scans_real_epackager_program_sample() {
+        let root = PathBuf::from(
+            std::env::var("EAGENT_EPACKAGER_PROGRAM_SAMPLE")
+                .expect("set EAGENT_EPACKAGER_PROGRAM_SAMPLE"),
+        );
+        let main = summarize(&root, false, Some(0)).unwrap();
+        let coverage = main.coverage.as_ref().unwrap();
+        assert!(coverage.complete, "{coverage:#?}");
+        assert!(!main.source_index.is_empty());
+        assert!(!main.windows.is_empty());
+        assert!(main
+            .project_files
+            .iter()
+            .any(|file| file.kind == "native_metadata" && file.status == "metadata_only"));
+
+        let modules = summarize(&root, true, Some(0)).unwrap();
+        assert!(modules.coverage.as_ref().unwrap().complete);
+        assert!(modules.source_index.len() >= main.source_index.len());
+        export_real_sample_map(&modules);
+    }
+
+    fn export_real_sample_map(map: &ECodeProjectMapResult) {
+        if let Ok(output) = std::env::var("EAGENT_ECODE_MAP_OUTPUT") {
+            fs::write(output, serde_json::to_vec(map).unwrap()).unwrap();
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 开发与验证
 
-本文面向 EAiCoding 0.2.1，更新于 2026-12-11。命令默认在仓库根目录的 PowerShell 中执行，目标平台为 Windows x64。文档导航见[文档入口](README.md)，产品操作见[使用指南](usage.md)，执行机制见[架构说明](architecture.md)。
+本文面向 EAiCoding 0.3.2，更新于 2026-12-14。命令默认在仓库根目录的 PowerShell 中执行，目标平台为 Windows x64。文档导航见[文档入口](README.md)，产品操作见[使用指南](usage.md)，执行机制见[架构说明](architecture.md)。
 
 本页列出开发方法与检查入口，不代表这些检查已经在当前提交上通过。0.1.x 的本机实测、截图及打包核验记录已移至[历史开发与验证记录](history/development-0.1.x.md)；其中的通过数量、性能数据和附件结论只适用于当时版本与环境。
 
@@ -9,12 +9,12 @@
 | 依赖 | 要求与用途 |
 | --- | --- |
 | Windows | x64；桌面测试需要可交互的 Windows 会话。 |
-| Node.js 与 npm | 建议使用 Node.js 22.19 或更新的 x64 完整安装；Node 可执行文件同目录须有 `LICENSE`。运行时准备脚本会复制当前 Node 及其许可。 |
+| Node.js 与 npm | 使用 Node.js 22.19+ 和 npm 11.21.3+；项目通过 `packageManager` 固定 npm 版本，并只维护 `package-lock.json`。Node 可执行文件同目录须有 `LICENSE`。运行时准备脚本会复制当前 Node 及其许可。 |
 | Rust | stable，使用 Windows MSVC 工具链；依赖由 [Cargo 清单](../src-tauri/Cargo.toml)和锁文件管理。 |
 | Visual Studio Build Tools | 安装桌面 C++ 开发组件与 Windows SDK，用于 Tauri、安装器 helper 和原生工具。 |
 | WebView2 | 桌面程序、原生工作区和菜单测试需要可用的 WebView2 Runtime。 |
 | 易语言环境 | 生成、回包、编译和原生 GUI 验证需要就绪的随包环境与工具。环境包准备见[发布与打包](releasing.md)，目录同步与环境检测见[使用指南](usage.md)。 |
-| Playwright | 仅浏览器或需要浏览器控制的原生回归使用；可单独安装，不必改变项目依赖和锁文件。 |
+| Playwright | 锁定为项目开发依赖；首次运行浏览器回归前执行 `npx playwright install chromium`。 |
 
 前端开发与完整桌面开发的依赖不同。模型调用和工程工具由 Tauri/Rust 及本地 Node 运行时提供，单独打开前端不能替代桌面程序。
 
@@ -53,11 +53,21 @@ dist/
 
 先从与改动直接相关的脚本开始，再补充涉及的生产构建、浏览器或原生检查。以下命令均在 [package.json](../package.json)登记；测试脚本中的 fixture、模拟传输和真实桌面操作具有不同范围，不能相互替代。
 
+| 验证层 | 命令 | 范围 |
+| --- | --- | --- |
+| 本机快速反馈 | `npm run test:all` | 快速回归与六组浏览器测试。 |
+| Windows CI 合并门禁 | `npm run test:ci` | `test:all` 加额外确定性 Node、Chromium、解析器和存储回归。 |
+| 外部真实工程样本 | `npm run test:ecode-corpus -- --sample-dir <解包目录> [--module-file <配对.ec>] [--program-file <独立.e>] [--e-root <含 e.exe 的目录>]` | 校验来源身份，执行解包目录扫描；独立 `.e` 会在临时目录解包、语义验证和扫描，可选调用 ECL 编译临时副本。样本不进入仓库或 CI。 |
+| 原生与发布候选 | `test:native-workbench`、`test:native-menu`、`test:native-gui`、`test:exui-native` | 需要 Windows WebView2、可交互桌面或易语言环境，按发版和改动范围执行。 |
+
+真实样本测试要求解包目录的 `info.json` 与 `project/.native_source.bin` 大小和 MD5 一致。若提供 `.ec` 路径，脚本还会确认它与唯一对应的 ecom 工程快照一致。根目录中的独立 `.e` 文件若与导出工程记录不匹配，不应作为该解包工程的往返配对样本。`--e-root` 仅在 Windows 下与 `--program-file` 搭配使用，编译产物保存在脚本临时目录，不会运行。
+
 | 改动范围 | 按需命令 | 核对重点 |
 | --- | --- | --- |
-| Agent 循环、选型、诊断和模型错误 | `npm run test:agent-runtime`<br>`npm run test:agent-choice`<br>`npm run test:agent-epl`<br>`npm run test:llm-errors` | 工具协议、重放、模型自主结束、错误分类、重试和取消。 |
+| Agent 循环、选型、诊断和模型错误 | `npm run test:agent-runtime`<br>`npm run test:agent-choice`<br>`npm run test:agent-epl`<br>`npm run test:llm-errors`<br>`npm run test:build-diagnostics` | 工具协议、重放、模型自主结束、错误分类、重试和取消；ecl 结构化诊断在构建与闭环报告中的透传。 |
+| 易语言工程分析 | `npm run test:ecode-analysis`<br>`npm run test:ecode-impact` | 源码分页和覆盖率、依赖、窗口事件、词法调用候选及输出预算。 |
 | 上下文、归档和恢复 | `npm run test:context-compaction`<br>`npm run test:context-injection`<br>`npm run test:manual-compaction`<br>`npm run test:tool-output-store`<br>`npm run test:tool-output-compaction`<br>`npm run test:turn-folding` | Token 预算、指令注入、交接摘要、完整工具组、归档身份、事务失败和检查点恢复。浏览器 IndexedDB 另见下节。 |
-| Skills、MCP 与会话权限 | `npm run test:agent-extensions`<br>`npm run test:session-permissions` | 资源路径、命令白名单、Schema、权限变化、MCP 工具及资源/提示。 |
+| Skills、MCP 与会话权限 | `npm run test:agent-extensions`<br>`npm run test:mcp-apps`<br>`npm run test:mcp-apps-ui`<br>`npm run test:session-permissions` | 资源路径、命令白名单、Schema、权限变化、MCP App 能力协商、沙箱消息和只读工具代理。 |
 | 目标、计划与 Timeline | `npm run test:workflow`<br>`npm run test:timeline`<br>`npm run test:timeline-host` | 自动续跑授权、计划审批、任务树、暂停边界、幂等和报告。 |
 | 模型配置与认证 | `npm run test:model-providers`<br>`npm run test:model-auth` | 协议、思考等级、自定义头、加密持久化、授权刷新和本地运行时；详细范围见[模型认证](model-authentication.md)。 |
 | 模块、支持库、结构化输出和检索 | `npm run test:module-parser`<br>`npm run test:fne-module-parser`<br>`npm run test:mcp-json`<br>`npm run test:parse-output`<br>`npm run test:agent-retrieval` | 模块解析、FNE 元数据、JSON 容错边界和接口检索证据。 |
@@ -77,18 +87,17 @@ cargo test --offline --locked --lib --manifest-path src-tauri/Cargo.toml
 
 ## 浏览器界面与 IndexedDB 验证
 
-可在临时目录安装 Playwright，避免修改项目锁文件：
+仓库锁定了 Node Playwright 版本。安装依赖后下载 Chromium 并运行浏览器回归：
 
 ```powershell
-npm install --prefix .tmp/browser-tools --no-save --package-lock=false playwright
-node .tmp/browser-tools/node_modules/playwright/cli.js install chromium
-$env:EAICODING_PLAYWRIGHT_MODULE = (Resolve-Path .tmp/browser-tools/node_modules/playwright/index.mjs).Path
+npm ci
+npx playwright install chromium
 npm run build
 npm run test:ui
 npm run test:tool-output-browser
 ```
 
-也可使用已有模块及系统 Edge：
+若要使用其他已有 Node Playwright 模块或系统 Edge：
 
 ```powershell
 $env:EAICODING_PLAYWRIGHT_MODULE = 'C:\tools\browser-tests\node_modules\playwright\index.mjs'

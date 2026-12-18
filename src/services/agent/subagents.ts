@@ -23,6 +23,48 @@ interface Entry {
   view: SubagentSnapshot; history: ChatMessage[]; handle?: SubagentRun; promise?: Promise<void>;
 }
 
+function updateEvidence(view: SubagentSnapshot, trace: AgentTrace): void {
+  view.completedSteps = trace.steps
+    .filter(step => step.toolCalls.length === step.toolResults.length)
+    .map(step => ({ index: step.index, finishReason: step.finishReason,
+      toolNames: step.toolCalls.map(call => call.name),
+      failedTools: step.toolResults.filter(result => !result.ok).map(result => result.toolName) }));
+  view.changedFiles = [...new Set(trace.steps.flatMap(step => step.toolResults.flatMap(result => [
+    ...(result.sourceChange ? [result.sourceChange.path] : []),
+    ...(result.sourceChanges ?? []).map(change => change.path),
+  ])))];
+  const pending = trace.steps.flatMap(step => step.toolCalls
+    .filter(call => !step.toolResults.some(result => result.toolCallId === call.id))
+    .map(call => {
+      const path = call.arguments.path ?? call.arguments.file_path ?? call.arguments.filePath;
+      const paths = typeof path === 'string' ? [path] : Array.isArray(call.arguments.edits)
+        ? call.arguments.edits.flatMap(edit => edit && typeof edit === 'object' && typeof edit.path === 'string' ? [edit.path] : [])
+        : [];
+      return { callId: call.id, toolName: call.name, paths };
+    }));
+  if (pending.length) view.pendingCalls = pending;
+  else if (trace.outcome === 'answer' || trace.outcome === 'needs_input'
+    || (view.pendingCalls ?? []).every(call => trace.steps.some(step => step.toolResults.some(result => result.toolCallId === call.callId)))) view.pendingCalls = [];
+}
+
+function toolSnapshot(view: SubagentSnapshot): Omit<SubagentSnapshot, 'prompt' | 'completedSteps' | 'changedFiles' | 'pendingCalls'> {
+  return { name: view.name, parent: view.parent, description: view.description, status: view.status,
+    startedAt: view.startedAt, endedAt: view.endedAt, result: view.result, toolCallCount: view.toolCallCount,
+    currentStatus: view.currentStatus };
+}
+
+export function createSubagentRecoveryPrompt(agent: SubagentSnapshot): string {
+  if (!agent.prompt?.trim()) throw new Error('该子任务没有可恢复的原始任务描述');
+  const completed = agent.completedSteps?.length
+    ? agent.completedSteps.map(step => `- 第 ${step.index} 步：${step.toolNames.length ? step.toolNames.join('、') : '模型处理'}${step.failedTools.length ? `，失败调用：${step.failedTools.join('、')}` : ''}`).join('\n')
+    : '尚无已完成步骤记录。';
+  const files = agent.changedFiles?.length ? agent.changedFiles.map(path => `- ${path}`).join('\n') : '没有记录到源码改动路径。';
+  const pending = agent.pendingCalls?.length
+    ? agent.pendingCalls.map(call => `- ${call.toolName}${call.paths.length ? `：${call.paths.join('、')}` : ''}`).join('\n')
+    : '没有记录到未完成的工具调用。';
+  return `按当前状态重新执行子任务“${agent.name}”。\n\n原始任务：\n${agent.prompt}\n\n上次已完成步骤：\n${completed}\n\n上次记录的改动路径：\n${files}\n\n中断时未完成的调用：\n${pending}\n\n这是用户显式选择的子任务恢复。先读取上述路径及本任务需要的其他文件，核对当前内容和会话文件历史检查点，再决定剩余操作。所有覆盖写入都使用本次 read_file 返回的 expected_hash。不要重放上次工具调用，也不要假定上次结果仍与当前文件一致。`;
+}
+
 export class SubagentCoordinator {
   private entries = new Map<string, Entry>();
   private inboxes = new Map<string, string[]>([[ROOT_AGENT, []]]);
@@ -57,7 +99,7 @@ export class SubagentCoordinator {
   }
   list(caller: string) {
     this.requireCaller(caller);
-    const agents = this.snapshots();
+    const agents = [...this.entries.values()].map(entry => toolSnapshot(entry.view));
     return { running: agents.filter(entry => entry.status === 'running').length, limit: SUBAGENT_LIMIT,
       agents: [{ name: ROOT_AGENT, description: '主智能体', status: 'running' }, ...agents] };
   }
@@ -73,7 +115,7 @@ export class SubagentCoordinator {
     if (name.split('/').length > MAX_DEPTH) throw new Error(`子智能体嵌套最多 ${MAX_DEPTH} 层`);
     if (this.entries.has(name)) throw new Error('子智能体名称已存在，请用 send_message 继续对话');
     if (!prompt.trim() || !description.trim()) throw new Error('任务和描述不能为空');
-    const entry: Entry = { view: { name, parent, description, status: 'running', startedAt: Date.now(), toolCallCount: 0 }, history: structuredClone(history) };
+    const entry: Entry = { view: { name, parent, description, prompt, status: 'running', startedAt: Date.now(), toolCallCount: 0 }, history: structuredClone(history) };
     this.entries.set(name, entry); this.inboxes.set(name, []);
     this.run(entry, prompt);
     return { kind: 'activation', name };
@@ -92,6 +134,7 @@ export class SubagentCoordinator {
     const finish = (trace?: AgentTrace, error?: unknown) => {
       entry.handle = undefined;
       if (trace) this.onUsage?.(trace.usage);
+      if (trace) updateEvidence(entry.view, trace);
       entry.view.toolCallCount = priorCalls + (trace?.toolCallCount ?? 0);
       entry.view.status = trace?.outcome === 'answer' ? 'completed' : trace?.outcome === 'aborted' ? 'aborted' : trace?.outcome === 'needs_input' ? 'needs_input' : 'error';
       entry.view.result = trace?.finalAnswer || (error instanceof Error ? error.message : error ? String(error) : '子智能体未返回完整答复');
@@ -112,7 +155,7 @@ ${result.slice(0, MAX_NOTICE_CHARS)}${suffix}`);
     try {
       const handle = this.start({ name: entry.view.name, parent: entry.view.parent, prompt, history: structuredClone(entry.history),
         onStatus: status => { entry.view.currentStatus = status; this.changed(); },
-        onTrace: trace => { entry.view.toolCallCount = priorCalls + trace.toolCallCount; this.changed(); },
+        onTrace: trace => { entry.view.toolCallCount = priorCalls + trace.toolCallCount; updateEvidence(entry.view, trace); this.changed(); },
         onConversation: messages => { entry.history = structuredClone(messages); },
       });
       entry.handle = handle;
@@ -154,7 +197,7 @@ ${message}`;
         timer = setTimeout(resolve, timeoutMs);
         check();
       }), signal);
-      return { agents: selected.map(entry => ({ ...entry.view })), timedOut: selected.some(entry => entry.view.status === 'running') };
+      return { agents: selected.map(entry => toolSnapshot(entry.view)), timedOut: selected.some(entry => entry.view.status === 'running') };
     } finally { unsubscribe(); if (timer !== undefined) clearTimeout(timer); }
   }
   hasRunningChildren(name: string): boolean { return this.descendants(name).some(entry => entry.view.status === 'running'); }

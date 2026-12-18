@@ -59,6 +59,16 @@ async function digest(text: string): Promise<string> {
 }
 const referenceId = async (scope: string, runId: string, toolCallId: string) => 'tool-output:v1:' + await digest(JSON.stringify([scope, runId, toolCallId]));
 const lineCount = (text: string) => { let count = 1; for (let index = 0; index < text.length; index++) if (text.charCodeAt(index) === 10) count++; return count; };
+function offsetAtLine(body: string, targetLine: number): number | null {
+  if (targetLine === 1) return 0;
+  let offset = 0;
+  for (let line = 1; line < targetLine; line++) {
+    const newline = body.indexOf('\n', offset);
+    if (newline < 0) return null;
+    offset = newline + 1;
+  }
+  return offset;
+}
 
 // The library update helper does not settle every failed get. Attach transaction
 // handlers before requests, and resolve only after the transaction commits.
@@ -97,7 +107,7 @@ export function archiveToolOutput(scope: string, runId: string, result: ToolResu
   // Snapshot before awaiting; later runner metadata or payload mutations cannot alter this write.
   const { outputRef: _reference, outputArchiveFailed: _failed, ...original } = result;
   const body = JSON.stringify(original, null, 2);
-  if (typeof result.ok !== 'boolean' || !Number.isFinite(result.durationMs) || !Object.prototype.hasOwnProperty.call(JSON.parse(body), 'content')) throw new TypeError('ToolResult must have a JSON serializable content and a valid status');
+  if (typeof result.ok !== 'boolean' || !Number.isFinite(result.durationMs) || !Object.prototype.hasOwnProperty.call(original, 'content') || original.content === undefined) throw new TypeError('ToolResult must have a JSON serializable content and a valid status');
   return serialized(scope, async () => {
     const reference: ToolOutputReference = { ref: await referenceId(scope, runId, original.toolCallId), bytes: encoder.encode(body).byteLength, sha256: await digest(body), lineCount: lineCount(body) };
     const candidate: StoredOutput = { version: 1, scope, runId, toolCallId: original.toolCallId, toolName: original.toolName, body, reference };
@@ -132,17 +142,25 @@ export async function readToolOutput(scope: string, reference: string | ToolOutp
   const loaded = await load(scope, reference);
   const empty = { ref, lines: [], nextCursor: null, coverage: { returnedChars: 0, returnedLines: 0, totalLines: 0, complete: false } };
   if (loaded.status !== 'ok') return { ...empty, ...loaded };
-  const { record } = loaded; const source = record.body.split(String.fromCharCode(10));
-  if (line > source.length + 1 || (line === source.length + 1 && offset !== 0) || (line <= source.length && offset > source[line - 1].length)) throw new RangeError('Read cursor is outside the archived JSON');
-  const lines: ToolOutputReadResult['lines'] = []; let returnedChars = 0; let spent = 0;
-  while (line <= source.length && lines.length < maxLines && spent < maxChars) {
-    const text = source[line - 1].slice(offset, offset + maxChars - spent);
-    const complete = offset + text.length === source[line - 1].length;
-    lines.push({ line, offset, text, complete }); returnedChars += text.length; spent += Math.max(1, text.length);
-    if (complete) { line++; offset = 0; } else offset += text.length;
+  const { record } = loaded, totalLines = record.reference.lineCount;
+  if (line > totalLines + 1 || (line === totalLines + 1 && offset !== 0)) throw new RangeError('Read cursor is outside the archived JSON');
+  let position = line <= totalLines ? offsetAtLine(record.body, line) : record.body.length + 1;
+  if (position === null) throw new RangeError('Read cursor is outside the archived JSON');
+  if (line <= totalLines) {
+    const newline = record.body.indexOf('\n', position), end = newline < 0 ? record.body.length : newline;
+    if (offset > end - position) throw new RangeError('Read cursor is outside the archived JSON');
   }
-  const nextCursor = line <= source.length ? { line, offset } : null;
-  return { status: nextCursor ? 'partial' : 'ok', ref, reference: { ...record.reference }, runId: record.runId, toolCallId: record.toolCallId, toolName: record.toolName, lines, nextCursor, coverage: { returnedChars, returnedLines: lines.length, totalLines: source.length, complete: nextCursor === null } };
+  const lines: ToolOutputReadResult['lines'] = []; let returnedChars = 0; let spent = 0;
+  while (line <= totalLines && lines.length < maxLines && spent < maxChars) {
+    const newline = record.body.indexOf('\n', position), end = newline < 0 ? record.body.length : newline;
+    const lineLength = end - position;
+    const text = record.body.slice(position + offset, Math.min(end, position + offset + maxChars - spent));
+    const complete = offset + text.length === lineLength;
+    lines.push({ line, offset, text, complete }); returnedChars += text.length; spent += Math.max(1, text.length);
+    if (complete) { line++; offset = 0; position = newline < 0 ? record.body.length + 1 : newline + 1; } else offset += text.length;
+  }
+  const nextCursor = line <= totalLines ? { line, offset } : null;
+  return { status: nextCursor ? 'partial' : 'ok', ref, reference: { ...record.reference }, runId: record.runId, toolCallId: record.toolCallId, toolName: record.toolName, lines, nextCursor, coverage: { returnedChars, returnedLines: lines.length, totalLines, complete: nextCursor === null } };
 }
 
 export async function searchToolOutputs(scope: string, query: string, options: ToolOutputSearchOptions = {}): Promise<ToolOutputSearchResult> {
@@ -170,28 +188,37 @@ export async function searchToolOutputs(scope: string, query: string, options: T
     const loaded = await load(scope, ref);
     if (loaded.status !== 'ok') { output.issues.push({ ref, ...loaded }); if (loaded.status === 'missing') output.coverage.missingRecords++; else output.coverage.corruptRecords++; continue; }
     const { record } = loaded; output.coverage.verifiedRecords++; output.coverage.verifiedBytes += record.reference.bytes;
-    const source = record.body.split(String.fromCharCode(10));
-    if (line > source.length + 1 || (line === source.length + 1 && offset !== 0) || (line <= source.length && offset > source[line - 1].length)) throw new RangeError('Search cursor is outside the archived JSON');
-    for (; line <= source.length; line++, offset = 0) {
-      const text = source[line - 1];
-      while (offset < text.length) {
+    const totalLines = record.reference.lineCount;
+    if (line > totalLines + 1 || (line === totalLines + 1 && offset !== 0)) throw new RangeError('Search cursor is outside the archived JSON');
+    let position = line <= totalLines ? offsetAtLine(record.body, line) : record.body.length + 1;
+    if (position === null) throw new RangeError('Search cursor is outside the archived JSON');
+    if (line <= totalLines) {
+      const newline = record.body.indexOf('\n', position), end = newline < 0 ? record.body.length : newline;
+      if (offset > end - position) throw new RangeError('Search cursor is outside the archived JSON');
+    }
+    for (; line <= totalLines;) {
+      const newline = record.body.indexOf('\n', position), end = newline < 0 ? record.body.length : newline;
+      const lineLength = end - position;
+      while (offset < lineLength) {
         const remaining = maxScanChars - output.coverage.scannedChars; if (!remaining) return stop({ ref, line, offset });
-        const end = Math.min(text.length, offset + remaining);
-        const relative = text.slice(offset, Math.min(text.length, end + query.length - 1)).indexOf(query);
-        const found = relative < 0 ? -1 : offset + relative;
-        if (found < 0 || found >= end) { output.coverage.scannedChars += end - offset; offset = end; continue; }
+        const scanEnd = Math.min(lineLength, offset + remaining);
+        const absolute = record.body.indexOf(query, position + offset);
+        const found = absolute < 0 || absolute >= position + Math.min(lineLength, scanEnd + query.length - 1) ? -1 : absolute - position;
+        if (found < 0 || found >= scanEnd) { output.coverage.scannedChars += scanEnd - offset; offset = scanEnd; continue; }
         output.coverage.scannedChars += found - offset; offset = found;
         if (maxChars - returnedChars < query.length) return stop({ ref, line, offset });
-        const length = Math.min(Math.max(240, query.length), maxChars - returnedChars, text.length);
-        const start = Math.min(Math.max(0, found - Math.floor((length - query.length) / 2)), text.length - length);
-        const excerpt = text.slice(start, start + length);
-        output.matches.push({ reference: { ...record.reference }, runId: record.runId, toolCallId: record.toolCallId, toolName: record.toolName, line, offset: found, textOffset: start, text: excerpt, matchLength: query.length, truncated: start > 0 || start + excerpt.length < text.length });
+        const length = Math.min(Math.max(240, query.length), maxChars - returnedChars, lineLength);
+        const start = Math.min(Math.max(0, found - Math.floor((length - query.length) / 2)), lineLength - length);
+        const excerpt = record.body.slice(position + start, position + start + length);
+        output.matches.push({ reference: { ...record.reference }, runId: record.runId, toolCallId: record.toolCallId, toolName: record.toolName, line, offset: found, textOffset: start, text: excerpt, matchLength: query.length, truncated: start > 0 || start + excerpt.length < lineLength });
         returnedChars += excerpt.length; offset++; output.coverage.scannedChars++;
         if (output.matches.length >= maxResults) return stop({ ref, line, offset });
       }
       // Charge the line boundary as well, so empty lines also consume the scan budget.
       if (output.coverage.scannedChars >= maxScanChars) return stop({ ref, line, offset });
       output.coverage.scannedChars++;
+      line++; offset = 0; position = newline < 0 ? record.body.length + 1 : newline + 1;
+      if (output.coverage.scannedChars >= maxScanChars && line <= totalLines) return stop({ ref, line, offset });
     }
   }
   return stop(null);

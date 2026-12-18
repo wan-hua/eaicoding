@@ -8,8 +8,11 @@ import { startSessionCacheMaintenance } from '@/services/session-maintenance';
 import { assertModelImageInput } from "@/services/llm/image-content";
 import { TrajectoryView } from "@/components/trajectory-view";
 import { TurnReview } from "@/components/turn-review";
+import { McpAppViewer } from "@/components/mcp-app-viewer";
 import { turnChanges } from "@/lib/turn-changes";
+import { buildAgentVerificationReceipt } from "@/lib/agent-verification";
 import "@/styles/code-work.css";
+import "@/styles/mcp-apps.css";
 import { WorkspacePane, type WorkspaceTab } from "@/components/workspace-pane";
 import { ConversationMenu } from "@/components/conversation-menu";
 import { copyText } from "@/lib/clipboard";
@@ -53,10 +56,12 @@ import { CodeBlock } from "@/components/code-block";
 import { DshAssistantFlow } from "@/components/conversation/dsh-assistant-flow";
 import { DocumentPreview } from "@/components/document-preview";
 import { DocumentPreviewContext, documentLanguage, fileName, isTextPath, type PreviewDocument } from "@/components/document-preview-context";
-import { useChatStore, useActiveSession } from "@/stores/chat";
+import { isWorkspaceDeletionInProgress, useChatStore, useActiveSession } from "@/stores/chat";
+import { getDefaultWorkspace } from "@/services/default-workspace";
 import { flushChatStorage, setChatPersistThrottling } from "@/stores/chat-storage";
 import { useSettingsStore } from "@/stores/settings";
 import { startAgentRun } from "@/services/agent/runner";
+import { createSubagentRecoveryPrompt } from '@/services/agent/subagents';
 import { WorkflowDialogs, WorkflowStatus } from "@/components/workflow";
 import { TimelineProgress, TimelinePanel } from "@/components/timeline";
 import { ToolApprovalDialog } from "@/components/tool-approval";
@@ -89,6 +94,7 @@ import type {
   LLMConfig,
   ToolCall,
   ToolResult,
+  SubagentSnapshot,
 } from "@/types/llm";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
@@ -100,13 +106,14 @@ import { cn } from "@/lib/utils";
 interface ChatViewProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  onOpenSettings: (section: string) => void;
   settingsOpen?: boolean;
 }
 
 interface ComposerDraft { text: string; files: string[]; images: ChatImage[] }
 const EMPTY_DRAFT: ComposerDraft = { text: "", files: [], images: [] };
 
-export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }: ChatViewProps) {
+export function ChatView({ sidebarOpen, onToggleSidebar, onOpenSettings, settingsOpen = false }: ChatViewProps) {
   const { t } = useTranslation();
   const session = useActiveSession();
   // Per-field selectors: subscribing to the whole store would re-render this
@@ -254,6 +261,12 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
   const [previewWidth, setPreviewWidth] = useState(520);
   const { rootRef: scrollRootRef, contentRef: scrollContentRef, showLatest, toLatest } = useChatScroll(activeSessionId, session?.messages);
   const accountSignedIn = useDeepSeekAccount(s => s.view.signedIn);
+  const profiles = useSettingsStore(s => s.profiles);
+  const activeProfileId = useSettingsStore(s => s.activeProfileId);
+  const selectedProfile = profiles.find(profile => profile.id === activeProfileId) ?? profiles[0];
+  const modelReady = accountSignedIn || Boolean(selectedProfile?.authMode === "api-key"
+    && selectedProfile.models?.some(model => model.id === selectedProfile.model)
+    && (selectedProfile.credentialConfigured || selectedProfile.envKey?.trim()));
   useEffect(() => {
     if (accountSignedIn) return;
     for (const run of runs.current.values()) {
@@ -371,7 +384,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     if (!rollbackLock.current) { setRollbackTarget(null); setRollbackError(''); }
   }, [activeSessionId]);
 
-  useEffect(() => { void invoke<string>("default_workspace").then(setDefaultWorkspace).catch(error => toast.error(`读取默认工作区失败：${String(error)}`)); }, []);
+  useEffect(() => { void getDefaultWorkspace().then(setDefaultWorkspace).catch(error => toast.error(`读取默认工作区失败：${String(error)}`)); }, []);
   const chooseWorkspace = async () => {
     if (rollbackLock.current) return;
     if (useChatStore.getState().activeSessionId && runs.current.has(useChatStore.getState().activeSessionId!)) return;
@@ -383,8 +396,8 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       const oldRoot = current?.workspacePath ?? defaultWorkspace;
       const normalized = (root: string) => root.replaceAll(String.fromCharCode(92), '/').split('/').filter(Boolean).join('/').toLowerCase();
       const changingHistoryRoot = current?.messages.some(item => item.historyCheckpointId) && normalized(oldRoot) !== normalized(selected);
-      const sid = changingHistoryRoot ? store.createSession() : store.activeSessionId ?? store.createSession();
-      store.setWorkspace(sid, selected);
+      if (changingHistoryRoot || !current) store.createSession(undefined, selected);
+      else store.setWorkspace(current.id, selected);
       if (changingHistoryRoot) toast.info('已为新工作区创建会话，原会话及回退历史已保留。');
     } catch (error) { toast.error(`选择工作区失败：${String(error)}`); }
   };
@@ -528,7 +541,13 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
       const userContent = messageWithFiles(text, files);
       const beforeSession = useChatStore.getState().sessions.find(item => item.id === sid)!;
-      const runWorkspace = options.resumeSnapshot?.workspaceRoot ?? beforeSession.workspacePath ?? defaultWorkspace;
+      let runWorkspace = options.resumeSnapshot?.workspaceRoot ?? beforeSession.workspacePath ?? defaultWorkspace;
+      if (!runWorkspace) {
+        runWorkspace = await getDefaultWorkspace();
+        if (mountedRef.current) setDefaultWorkspace(runWorkspace);
+        if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
+      }
+      if (isWorkspaceDeletionInProgress(runWorkspace)) throw new Error('工作区正在删除，请等待删除完成后再发送。');
       const messageId = crypto.randomUUID();
       const historyContext = await captureSessionCheckpoint(() => options.beforeSession ?? useChatStore.getState().sessions.find(item => item.id === sid) ?? beforeSession, runWorkspace, messageId, { text, files, images });
       if (run.cancelled || !mountedRef.current || !useChatStore.getState().sessions.some(item => item.id === sid)) return;
@@ -692,6 +711,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
     try {
       const messageId = crypto.randomUUID();
       const root = beforeSession.workspacePath ?? defaultWorkspace;
+      if (isWorkspaceDeletionInProgress(root)) throw new Error('工作区正在删除，请等待删除完成后再发送。');
       const checkpoint = await captureSessionCheckpoint(() => useChatStore.getState().sessions.find(item => item.id === sid) ?? beforeSession, root, messageId, { text: items.map(item => item.text).join('\n\n'), files: items.flatMap(item => item.files), images });
       if (run.cancelled || !run.handle.steer(correction, () => appendMessage(sid, { id: messageId, role: 'user', contextOrigin: 'user', content: correction, images: images.length ? images : undefined, historyCheckpointId: checkpoint.checkpointId, historyWorkspaceRoot: root, historyBroadChanges: checkpoint.broadChanges }), images)) return false;
     } catch (error) { toast.error(String(error instanceof Error ? error.message : error)); return false; }
@@ -883,6 +903,15 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
       await runAgentMessage({ text: '恢复并继续上次中断的任务。', sessionId: sid, resumeSnapshot: snapshot });
     } catch (error) { toast.error('读取执行检查点失败：' + (error instanceof Error ? error.message : String(error))); }
   }, [runAgentMessage]);
+  const handleRecoverSubagent = useCallback(async (agent: SubagentSnapshot) => {
+    const sid = useChatStore.getState().activeSessionId;
+    if (!sid || runs.current.has(sid)) return;
+    try {
+      await runAgentMessage({ text: createSubagentRecoveryPrompt(agent), sessionId: sid, source: 'human' });
+    } catch (error) {
+      toast.error('恢复子任务失败：' + (error instanceof Error ? error.message : String(error)));
+    }
+  }, [runAgentMessage]);
 
   const requestRollback = useCallback((message: ChatMessage) => {
     const sessionId = useChatStore.getState().activeSessionId;
@@ -984,6 +1013,27 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
                     <p className="text-sm leading-6">
                       {t("chat.welcomeDescription")}
                     </p>
+                    <section className="mx-auto mt-5 grid max-w-xl gap-3 rounded-xl border border-border/70 bg-background/80 p-4 text-left shadow-sm" aria-label="开始前设置">
+                      <div className="flex items-center justify-between gap-4 text-sm">
+                        <span className="text-muted-foreground">模型连接</span>
+                        <span className={modelReady ? "text-foreground" : "text-amber-600 dark:text-amber-400"}>{modelReady ? "已配置" : "需要配置或登录"}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-4 text-sm">
+                        <span className="text-muted-foreground">工作区</span>
+                        <span className="max-w-[65%] truncate text-right text-foreground" aria-label={workspace ? `工作区 ${workspace}` : undefined}>{workspace ? fileName(workspace) : "正在读取默认目录"}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <Button type="button" variant="secondary" size="sm" aria-label="打开模型设置" onClick={() => onOpenSettings("providers")}>模型设置</Button>
+                        <Button type="button" variant="secondary" size="sm" aria-label="选择工作区" onClick={() => void chooseWorkspace()}>选择工作区</Button>
+                      </div>
+                      <p className="text-xs leading-5 text-muted-foreground">易语言工具链会在首次解析或编译时检查。发送任务后，回执会标明文件改动和编译验证状态。</p>
+                    </section>
+                    <section className="mx-auto flex max-w-xl flex-wrap items-center justify-center gap-2" aria-label="常见任务">
+                      <span className="mr-1 text-xs">快速开始</span>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请只读分析当前工作区的易语言工程结构、模块依赖和主要事件，先给出简明结论，不修改文件。")}>检查工程</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请根据当前工作区中的最新易语言编译日志定位错误，解释根因并给出最小修复方案。确认后再改动源码，最后重新验证。")}>分析编译错误</Button>
+                      <Button type="button" variant="ghost" size="sm" className="text-xs" onClick={() => setInput("请在当前工作区创建一个简单易语言窗口，包含标题、输入框和确认按钮。先检查现有工程约定，再生成可编辑源码并验证。")}>生成窗口</Button>
+                    </section>
                   </div>
                 </div>
               )}
@@ -996,7 +1046,7 @@ export function ChatView({ sidebarOpen, onToggleSidebar, settingsOpen = false }:
 
               {virtualMessages.items.map((msg, index) => (
                 <Fragment key={msg.id}>
-                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} onRollback={requestRollback} rollbackDisabled={!historyRecovered || rollbackBusy || runs.current.size > 0 || compactions.current.size > 0} />
+                  <MessageBubble message={msg} onChoice={handleAgentChoice} onReview={handleReview} onResume={handleResume} onRecoverSubagent={handleRecoverSubagent} onRollback={requestRollback} rollbackDisabled={!historyRecovered || rollbackBusy || runs.current.size > 0 || compactions.current.size > 0} />
                   {virtualMessages.offset + index === lastAssistantMessageIndex && (
                     <div className="message-enter chat-pet-row flex justify-start">
                       <DesktopPet placement="chat" />
@@ -1155,6 +1205,7 @@ const MessageBubble = memo(function MessageBubble({
   onChoice,
   onReview,
   onResume,
+  onRecoverSubagent,
   onRollback,
   rollbackDisabled,
 }: {
@@ -1162,6 +1213,7 @@ const MessageBubble = memo(function MessageBubble({
   onChoice: (choice: string, request: AgentUserChoiceRequest) => void;
   onReview: (id: string) => void;
   onResume: () => void;
+  onRecoverSubagent: (agent: SubagentSnapshot) => void;
   onRollback: (message: ChatMessage) => void;
   rollbackDisabled: boolean;
 }) {
@@ -1171,6 +1223,9 @@ const MessageBubble = memo(function MessageBubble({
   const trace = message.agentTrace;
   const pendingChoice = !isUser ? trace?.pendingUserChoice : undefined;
   const displayContent = message.content;
+  const renderMarkdown = useCallback((text: string, streaming = false) => <MarkdownView content={text} streaming={streaming} />, []);
+  const renderTool = useCallback((call: ToolCall, result: ToolResult | null, running: boolean, active: boolean) =>
+    <ToolCallRow key={call.id} call={call} result={result} running={running} active={active} />, []);
 
   return (
     <div
@@ -1196,12 +1251,14 @@ const MessageBubble = memo(function MessageBubble({
         ) : (
           <DshAssistantFlow
             message={message}
-            renderMarkdown={text => <MarkdownView content={text} />}
-            renderTool={(call, result, running, active) => <ToolCallRow key={call.id} call={call} result={result} running={running} active={active} />}
+            renderMarkdown={renderMarkdown}
+            renderTool={renderTool}
+            onRecoverSubagent={message.isStreaming ? undefined : onRecoverSubagent}
           />
         )}
 
         {!isUser && trace && <AgentArtifacts trace={trace} />}
+        {!isUser && !message.isStreaming && trace && <AgentVerificationReceipt trace={trace} />}
         {!message.isStreaming && (displayContent || isUser) && <ReplyActions text={displayContent} isUser={isUser} timestamp={message.timestamp} onRollback={isUser ? () => onRollback(message) : undefined} rollbackDisabled={rollbackDisabled || !message.historyCheckpointId} rollbackUnavailable={!message.historyCheckpointId} />}
         {!isUser && !message.isStreaming && trace && ['aborted', 'error', 'max_steps'].includes(trace.outcome) && <button type="button" className="turn-changes-summary" onClick={onResume}>从执行检查点恢复</button>}
         {codeWorkView && changes.length > 0 && <button type="button" className="turn-changes-summary" onClick={() => onReview(message.id)}><Code size={14} />{changes.length} 个文件已更改<span>查看本轮改动</span></button>}
@@ -1281,6 +1338,39 @@ function AgentArtifacts({ trace }: { trace: AgentTrace }) {
   }, [trace]);
   if (!paths.length) return null;
   return <div className="agent-artifacts">{paths.map(path => <button type="button" key={path} onClick={() => void openPath(path).catch(error => toast.error(`打开失败：${String(error)}`))}><FileText size={14} />{fileName(path)}<span>打开</span></button>)}</div>;
+}
+
+function AgentVerificationReceipt({ trace }: { trace: AgentTrace }) {
+  const receipt = useMemo(() => buildAgentVerificationReceipt(trace), [trace]);
+  if (!receipt) return null;
+  const buildStatus = {
+    "not-run": "本轮未执行编译",
+    passed: "最近一次构建成功",
+    failed: "最近一次构建失败",
+    "after-change": "构建后仍有源码改动",
+    unknown: "构建结果待核对",
+  }[receipt.build];
+  return <section className="agent-verification-receipt" aria-label="任务验证回执">
+    <strong>核对记录</strong>
+    {receipt.changedFiles > 0 && <span>记录到 {receipt.changedFiles} 个源码文件改动</span>}
+    <span>{buildStatus}</span>
+    {receipt.analysisCoverage !== null && <span>{receipt.analysisCoverage ? "工程扫描覆盖完整" : "工程扫描存在未覆盖项"}</span>}
+    {receipt.buildEvidence?.sourcePath && <span title={`实际送交 ECL 编译的 .e 文件：${receipt.buildEvidence.sourcePath}`}>
+      编译源 {fileName(receipt.buildEvidence.sourcePath)}
+    </span>}
+    {receipt.buildEvidence?.sourceSha256 && <span title={`实际送交 ECL 编译的 .e 文件 SHA-256：${receipt.buildEvidence.sourceSha256}`}>
+      源哈希 {receipt.buildEvidence.sourceSha256.slice(0, 12)}
+    </span>}
+    {receipt.buildEvidence?.outputPath && <span title={`编译产物：${receipt.buildEvidence.outputPath}`}>
+      产物 {fileName(receipt.buildEvidence.outputPath)}
+    </span>}
+    {receipt.buildEvidence?.outputSha256 && <span title={`编译产物 SHA-256：${receipt.buildEvidence.outputSha256}`}>
+      产物哈希 {receipt.buildEvidence.outputSha256.slice(0, 12)}
+    </span>}
+    {receipt.buildEvidence?.modulePaths.map((path) => <span key={path} title={`实际传入编译的模块：${path}`}>
+      模块 {fileName(path)}
+    </span>)}
+  </section>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1411,7 +1501,7 @@ function extractResultContent(content: unknown): ToolResultContent {
     filePath: typeof c.path === "string" ? c.path : undefined,
     encoding: typeof c.encoding === "string" ? c.encoding : undefined,
     bytes: typeof c.bytes === "number" ? c.bytes : undefined,
-    truncated: c.is_partial === true || c.truncated === true,
+    truncated: c.is_partial === true || c.truncated === true || typeof c.excerpt === "string",
     startLine: typeof c.start_line === "number" ? c.start_line : undefined,
     startChar: typeof c.start_char === "number" ? c.start_char : undefined,
     nextStartChar: typeof c.next_start_char === "number" ? c.next_start_char : null,
@@ -1426,7 +1516,7 @@ function extractResultContent(content: unknown): ToolResultContent {
         Boolean(item) && typeof item === "object" && !Array.isArray(item))
       : undefined,
     fileContent: typeof c.content === "string" ? c.content : undefined,
-    outputExcerpt: typeof c.output_excerpt === "string" ? c.output_excerpt : undefined,
+    outputExcerpt: typeof c.output_excerpt === "string" ? c.output_excerpt : typeof c.excerpt === "string" ? c.excerpt : undefined,
     raw: content,
   };
 }
@@ -1525,11 +1615,14 @@ function toolIcon(name: string) {
   return FileText;
 }
 
-function ToolCallRow({ call, result, running, active }: { call: ToolCall; result: ToolResult | null; running: boolean; active: boolean }) {
+const ToolCallRow = memo(function ToolCallRow({ call, result, running, active }: { call: ToolCall; result: ToolResult | null; running: boolean; active: boolean }) {
   const [open, setOpen] = useState(false);
   const openPreview = useContext(DocumentPreviewContext);
   const rc = result ? extractResultContent(result.content) : null;
   const failed = Boolean(result && (!result.ok || rc?.success === false));
+  const mcpAppResult = result?.content && typeof result.content === "object"
+    ? (result.content as Record<string, unknown>).content
+    : undefined;
   const state = result ? failed ? "failed" : "done" : running ? active ? "running" : "queued" : "stopped";
   const Icon = toolIcon(call.name);
   const preview = toolPreviewDocument(call, result);
@@ -1547,6 +1640,7 @@ function ToolCallRow({ call, result, running, active }: { call: ToolCall; result
         ? <button type="button" className="agent-tool-file" onClick={() => openPreview(preview)}>{summary}</button>
         : <button type="button" className="agent-tool-summary" onClick={() => setOpen(value => !value)}>{summary}</button>}</>}
       <span className="agent-tool-state">{state === "running" ? "执行中" : state === "queued" ? "等待执行" : state === "failed" ? "失败" : state === "stopped" ? "未完成" : ""}</span>
+      {result?.ok && result.mcpApp && Array.isArray(mcpAppResult) && <McpAppViewer descriptor={result.mcpApp} call={call} result={result} />}
     </div>
     {failed && <div className="agent-tool-error" role="status">{error || "执行失败，展开查看详情。"}</div>}
     {open && <div className="agent-tool-details">
@@ -1554,14 +1648,14 @@ function ToolCallRow({ call, result, running, active }: { call: ToolCall; result
       {preview && <button type="button" className="agent-preview-link" onClick={() => openPreview?.(preview)}><FileText size={14} />{preview.title}<span>在右侧预览</span></button>}
       {rc?.fileContent && <CodeBlock code={rc.fileContent} language={documentLanguage(rc.filePath ?? "", rc.fileContent)} startLine={rc.startLine} />}
       {rc?.truncated && <p className="text-muted-foreground">当前为文件片段，可在右侧继续读取。</p>}
-      {(rc?.stderr || rc?.stdout || error || rc?.repairInstruction) && <pre className="agent-tool-log">{[error, rc?.repairInstruction, rc?.stderr, rc?.stdout].filter(Boolean).join("\n")}</pre>}
+      {(rc?.stderr || rc?.stdout || error || rc?.repairInstruction) && <pre className="agent-tool-log">{[error, rc?.repairInstruction, rc?.stderr, rc?.stdout, rc?.outputExcerpt].filter(Boolean).join("\n")}</pre>}
       {rc?.changedFiles && <div className="agent-changed-files">{rc.changedFiles.map((file, index) => <div key={index}>{String(file.relativePath ?? file.path ?? "文件")} <span>+{Number(file.addedLines ?? 0)} / −{Number(file.removedLines ?? 0)}</span></div>)}</div>}
       {path && <div className="agent-detail-path">{shortenPath(path)}<FileActions filePath={path} /></div>}
       {[rc?.buildReportPath, rc?.snapshotPath, rc?.workflowStatePath, rc?.ecodeDir].filter((item): item is string => Boolean(item)).map(item => <div className="agent-detail-path" key={item}>{shortenPath(item)}<FileActions filePath={item} /></div>)}
       <ToolDiagnostics call={call} result={result} />
     </div>}
   </div>;
-}
+});
 
 function ToolDiagnostics({ call, result }: { call: ToolCall; result: ToolResult | null }) {
   const [open, setOpen] = useState(false);

@@ -79,6 +79,20 @@ test('literal search preserves matches at scan boundaries and resumes every offs
   assert.deepEqual(actual, baseline.matches.map(match => [match.reference.ref, match.line, match.offset])); assert.equal((await api.searchToolOutputs('search', 'a.*[0]')).matches.length, 0);
   return { matches: actual.length, pages };
 });
+test('read and search cursors advance across line boundaries without splitting the complete archive', async () => {
+  const reference = await api.archiveToolOutput('line-cursors', 'run', result('line-cursors', { text: 'first\nsecond\nthird' }));
+  const all = await readAll('line-cursors', reference, 19);
+  assert.deepEqual(JSON.parse(all.body), result('line-cursors', { text: 'first\nsecond\nthird' }));
+  let cursor; let pages = 0;
+  do {
+    const page = await api.searchToolOutputs('line-cursors', '__absent__', { cursor, maxScanChars: 1, maxRecords: 1 });
+    assert.equal(page.coverage.scannedChars <= 1, true);
+    if (page.nextCursor) assert.notDeepEqual(page.nextCursor, cursor, 'single-character scan pages must advance');
+    cursor = page.nextCursor;
+    assert(++pages < 4000);
+  } while (cursor);
+  assert(pages > 1);
+});
 test('search excerpts always contain a complete large query and report verified bytes separately', async () => {
   const query = 'Q'.repeat(512); const reference = await api.archiveToolOutput('large-query', 'run', result('large-query', { text: 'x'.repeat(100) + query + 'y'.repeat(100) }));
   const page = await api.searchToolOutputs('large-query', query, { maxChars: 512, maxScanChars: 1048576 }); assert.equal(page.matches.length, 1); assert.equal(page.matches[0].text, query); assert.equal(page.coverage.verifiedBytes, reference.bytes);

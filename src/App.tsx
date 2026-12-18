@@ -110,7 +110,9 @@ export default function App() {
               className="app-main-surface flex h-full min-w-0 flex-col"
               style={{ marginLeft: sidebarOpen ? sidebarWidth : 0 }}
             >
-              <ChatView sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar} settingsOpen={settingsOpen || accountOverlayOpen || menuOverlayOpen || platformPage !== null} />
+              <ChatView sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar}
+                onOpenSettings={section => { setSettingsSection(section); setSettingsOpen(true); }}
+                settingsOpen={settingsOpen || accountOverlayOpen || menuOverlayOpen || platformPage !== null} />
             </main>
           </div>
         </div>

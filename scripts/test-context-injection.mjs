@@ -23,15 +23,24 @@ const fixtures = {
 mockIPC((cmd, args) => {
   fixtures.calls.push({ cmd, args });
   if (cmd === 'sync_easy_language_env' || cmd === 'reset_bundled_eroot') return null;
-  if (cmd === 'collect_workspace_instructions') return fixtures.instructions;
-  if (cmd === 'read_text_file_for_agent') {
-    const content = fixtures.files.get(args.filePath);
-    if (content === undefined) throw new Error('missing fixture ' + args.filePath);
-    return { path: args.filePath, content, encoding: 'utf-8', bytes: content.length, truncated: false, code_hash: 'hash', start_char: 0, returned_chars: content.length, total_chars: content.length, start_line: 1, total_lines: 1, next_start_char: null, is_partial: false };
-  }
   if (cmd === 'probe_easy_language_env') {
     if (fixtures.probe instanceof Error) throw fixtures.probe;
     return fixtures.probe;
+  }
+  if (cmd === 'agent_runtime_request') {
+    if (args.input?.operation === 'scope.command.open') return { commandId: 'context-command' };
+    return {};
+  }
+  if (cmd === 'prepare_agent_context') {
+    if (!args.agentPermission?.scopeId || !args.agentPermission?.callId || !args.commandId) throw new Error('missing scoped context permission');
+    return {
+      instructions: {
+        files: fixtures.instructions.files.map(file => ({ display: file.display_path, content: fixtures.files.get(file.path) ?? '' })),
+        oversized: fixtures.instructions.oversized,
+        notes: fixtures.instructions.notes,
+      },
+      probe: fixtures.probe instanceof Error ? null : fixtures.probe,
+    };
   }
   throw new Error('Unexpected Tauri call: ' + cmd);
 }, { shouldMockEvents: true });
@@ -74,6 +83,12 @@ const probe = (overrides = {}) => ({
   sync_copied_files: null,
   ...overrides,
 });
+const buildContext = (overrides = {}) => api.buildAgentContextMessage({
+  workspaceRoot: 'D:/fixture/project',
+  scopeId: 'context-test-scope',
+  signal: new AbortController().signal,
+  ...overrides,
+});
 
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
@@ -93,8 +108,13 @@ test('injects workspace instructions and environment facts in one framed message
   setFileContent('AGENTS.md', '根规则：先读后改');
   setFileContent('app/AGENTS.md', '子目录规则：使用中文命名');
   fixtures.probe = probe();
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project/app' });
-  assert.equal(fixtures.calls.findLast(call => call.cmd === 'probe_easy_language_env').args.rootPath, null);
+  const message = await buildContext({ workspaceRoot: 'D:/fixture/project/app' });
+  const preparedCall = fixtures.calls.find(call => call.cmd === 'prepare_agent_context');
+  assert.equal(preparedCall.args.workspaceRoot, 'D:/fixture/project/app');
+  assert.equal(preparedCall.args.agentPermission.scopeId, 'context-test-scope');
+  assert.ok(preparedCall.args.agentPermission.callId);
+  assert.ok(preparedCall.args.commandId);
+  assert.equal(fixtures.calls.some(call => ['collect_workspace_instructions', 'read_text_file_for_agent', 'probe_easy_language_env'].includes(call.cmd)), false);
   assert.equal(message.id, 'agent_context');
   assert.equal(message.role, 'system');
   assert.match(message.content, /^【本机易语言环境】/);
@@ -113,7 +133,7 @@ test('injects workspace instructions and environment facts in one framed message
 test('reports the merged local installation next to the bundled environment', async () => {
   resetInstructions([]);
   fixtures.probe = probe({ sync_source: 'D:/Program Files (x86)/e', sync_finished_at_ms: Date.UTC(2026, 11, 10, 5, 30), sync_copied_files: 3 });
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
+  const message = await buildContext();
   assert.match(message.content, /本地目录：D:\/Program Files \(x86\)\/e（已合并到随包环境，最近同步 2026-12-10 05:30）/);
   assert.match(message.content, /来源：随包环境/);
   return { syncLine: true };
@@ -124,7 +144,7 @@ test('folds a duplicate CLAUDE.md copy and keeps the candidate group intact', as
   setFileContent('AGENTS.md', 'same rule');
   setFileContent('CLAUDE.md', '  same rule  ');
   fixtures.probe = probe();
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
+  const message = await buildContext();
   assert.equal((message.content.match(/<workspace-instructions>/g) ?? []).length, 1, 'duplicate content must render once');
   assert.match(message.content, /跳过内容重复的候选文件：CLAUDE\.md/);
   return { renderedBlocks: 1 };
@@ -137,7 +157,7 @@ test('spends the byte budget on the most specific file and names what it dropped
   setFileContent('AGENTS.md', broad);
   setFileContent('app/AGENTS.md', specific);
   fixtures.probe = probe();
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project/app' });
+  const message = await buildContext({ workspaceRoot: 'D:/fixture/project/app' });
   assert.match(message.content, /omitted AGENTS\.md/);
   assert.match(message.content, /truncated app\/AGENTS\.md from 20000 to 16384 bytes/);
   assert.ok(!message.content.includes(broad.slice(0, 200)), 'broader file content must be omitted');
@@ -149,7 +169,7 @@ test('repository text cannot close the injected frame', async () => {
   resetInstructions([instructionFile('AGENTS.md', hostile)]);
   setFileContent('AGENTS.md', hostile);
   fixtures.probe = probe();
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
+  const message = await buildContext();
   assert.equal((message.content.match(/<\/system-reminder>/g) ?? []).length, 1, 'only the plugin-owned closing tag may survive');
   assert.match(message.content, /<\\\/system-reminder>/);
   assert.match(message.content, /<\\\/workspace-instructions>/);
@@ -159,7 +179,7 @@ test('repository text cannot close the injected frame', async () => {
 test('reports a missing installation instead of silently dropping the environment', async () => {
   resetInstructions([]);
   fixtures.probe = probe({ root: 'D:/e', root_source: 'missing', exists: false, is_compile_ready: false, tools: [], support_library_files: 0, module_files: 0 });
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
+  const message = await buildContext();
   assert.match(message.content, /随包易语言环境尚未就绪/);
   assert.match(message.content, /scan_easy_language_env/);
   assert.doesNotMatch(message.content, /<system-reminder>/, 'no instructions means no frame');
@@ -170,12 +190,48 @@ test('greetings skip injection and a failing probe never breaks the run', async 
   resetInstructions([instructionFile('AGENTS.md', 'rule')]);
   setFileContent('AGENTS.md', 'rule');
   fixtures.probe = probe();
-  assert.equal(await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project', socialTurn: true }), null);
+  assert.equal(await buildContext({ socialTurn: true }), null);
   fixtures.probe = new Error('probe unavailable');
-  const message = await api.buildAgentContextMessage({ workspaceRoot: 'D:/fixture/project' });
+  const message = await buildContext();
   assert.ok(message.content.includes('Instructions from: AGENTS.md'));
   assert.doesNotMatch(message.content, /本机易语言环境/);
   return { socialTurn: null, degraded: true };
+});
+
+test('sessions without a workspace skip environment reads without a permission scope', async () => {
+  resetInstructions([]);
+  fixtures.calls = [];
+  fixtures.probe = probe();
+  const message = await api.buildAgentContextMessage({});
+  assert.equal(message, null);
+  assert.deepEqual(fixtures.calls, [], 'no native environment read may bypass the scoped preload');
+  return { unscopedReads: 0 };
+});
+
+test('workspace preloads without a native scope are skipped without IPC', async () => {
+  resetInstructions([]);
+  fixtures.calls = [];
+  fixtures.probe = probe();
+  const message = await api.buildAgentContextMessage({
+    workspaceRoot: 'D:/fixture/project/app',
+    signal: new AbortController().signal,
+  });
+  assert.equal(message, null);
+  assert.deepEqual(fixtures.calls, [], 'the call id and active scope are required before native reads');
+  return { unscopedReads: 0 };
+});
+
+test('workspace preloads without an abort signal are skipped without IPC', async () => {
+  resetInstructions([]);
+  fixtures.calls = [];
+  fixtures.probe = probe();
+  const message = await api.buildAgentContextMessage({
+    workspaceRoot: 'D:/fixture/project/app',
+    scopeId: 'context-test-scope',
+  });
+  assert.equal(message, null);
+  assert.deepEqual(fixtures.calls, [], 'the permission signal is required before native reads');
+  return { unscopedReads: 0 };
 });
 
 test('counts UTF-8 bytes so the budget matches what the model receives', async () => {

@@ -5,8 +5,8 @@ function stringMap(value, label) {
   return value;
 }
 export function validateRuntimeSettings(config) {
-  if (!config || !Array.isArray(config.skillDirectories) || !Array.isArray(config.additionalRoots) || !Array.isArray(config.mcpServers)) throw new Error('Agent 设置格式错误');
-  for (const dirs of [config.skillDirectories, config.additionalRoots]) if (dirs.length > 40 || dirs.some(p => typeof p !== 'string' || !path.isAbsolute(p))) throw new Error('目录必须是绝对路径，最多 40 个');
+  if (!config || !Array.isArray(config.skillDirectories) || !Array.isArray(config.mcpServers)) throw new Error('Agent 设置格式错误');
+  if (config.skillDirectories.length > 40 || config.skillDirectories.some(p => typeof p !== 'string' || !path.isAbsolute(p))) throw new Error('目录必须是绝对路径，最多 40 个');
   for (const list of [config.disabledSkills ?? [], config.removedSkills ?? []]) if (!Array.isArray(list) || list.some(name => typeof name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > 64)) throw new Error('技能禁用或移除列表格式错误');
   if (!Array.isArray(config.allowedExecutables) || config.allowedExecutables.some(p => typeof p !== 'string' || !p.trim())) throw new Error('命令白名单格式错误');
   if (config.mcpServers.length > 32) throw new Error('最多配置 32 个 MCP 服务器');

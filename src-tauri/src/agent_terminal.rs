@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -420,6 +421,17 @@ fn current_lease(scope: &str) -> Result<Arc<ScopeLease>, String> {
         .map_err(|_| "终端注册表无法锁定")?
         .lease(scope)
 }
+async fn capture_scope_lease_before<F>(
+    scope: &str,
+    permission_check: F,
+) -> Result<Arc<ScopeLease>, String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    let lease = current_lease(scope)?;
+    permission_check.await?;
+    Ok(lease)
+}
 fn owned_terminal(scope: &str, id: &str) -> Result<Arc<AgentTerminal>, String> {
     Ok(TERMINALS
         .lock()
@@ -506,9 +518,28 @@ pub async fn agent_terminal_open(
     cols: Option<u16>,
     rows: Option<u16>,
     request_id: Option<String>,
+    agent_permission: Option<Value>,
 ) -> Result<TerminalInfo, String> {
-    // Capture before the first await; a downgrade/upgrade cannot revive this request.
-    let lease = current_lease(&scope_id)?;
+    let lease = capture_scope_lease_before(&scope_id, async {
+        if let Some(permission) = agent_permission {
+            crate::session_permissions::check_invoke_deferred(
+                "agent_terminal_open",
+                serde_json::json!({
+                    "agentPermission": permission,
+                    "scopeId": scope_id,
+                    "workspaceRoot": workspace_root,
+                    "executable": executable,
+                    "args": args,
+                    "cwd": cwd,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await?;
     crate::task_cancel::cancellable(request_id, async {
         let config = crate::agent_runtime::settings(&app).await?;
         let (executable, args) = launch_arguments(executable, args)?;
@@ -913,6 +944,33 @@ fn spawn_terminal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn deferred_permission_check_cannot_revive_a_reopened_scope() {
+        let scope = format!("terminal-lease-test-{}", opaque_id());
+        open_scope(&scope).unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task_scope = scope.clone();
+        let task = tokio::spawn(async move {
+            capture_scope_lease_before(&task_scope, async move {
+                entered_tx.send(()).unwrap();
+                release_rx.await.map_err(|error| error.to_string())?;
+                Ok(())
+            })
+            .await
+        });
+
+        entered_rx.await.unwrap();
+        close_scope(&scope).unwrap();
+        open_scope(&scope).unwrap();
+        release_tx.send(()).unwrap();
+        let stale_lease = task.await.unwrap().unwrap();
+        let registry = TERMINALS.lock().unwrap();
+        assert!(registry.check_lease(&scope, &stale_lease).is_err());
+        drop(registry);
+        close_scope(&scope).unwrap();
+    }
+
     #[test]
     fn terminal_protocol_replies_survive_every_chunk_boundary() {
         let queries = b"text\x1b[6n\x1b[?6n\x1b[5n\x1b[c\x1b[0c\x1b[>c\x1b[>0c";

@@ -25,7 +25,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static SETTINGS_WRITE: Mutex<()> = Mutex::const_new(());
 
 fn defaults() -> Value {
-    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "additionalRoots": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet", "powershell.exe"], "mcpServers": [], "idleTimeoutSeconds": 600 })
+    json!({ "skillDirectories": [], "disabledSkills": [], "removedSkills": [], "commandsEnabled": false, "allowedExecutables": ["git", "npm.cmd", "pnpm.cmd", "node", "cargo", "python", "dotnet", "powershell.exe"], "mcpServers": [], "idleTimeoutSeconds": 600 })
 }
 fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
@@ -36,8 +36,14 @@ fn settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 }
 pub(crate) async fn settings(app: &AppHandle) -> Result<Value, String> {
     match tokio::fs::read_to_string(settings_path(app)?).await {
-        Ok(encrypted) => serde_json::from_str(&crypto::decrypt_secret(encrypted)?)
-            .map_err(|_| "Agent 设置文件损坏".into()),
+        Ok(encrypted) => {
+            let mut config: Value = serde_json::from_str(&crypto::decrypt_secret(encrypted)?)
+                .map_err(|_| "Agent 设置文件损坏")?;
+            if let Some(config) = config.as_object_mut() {
+                config.remove("additionalRoots");
+            }
+            Ok(config)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(defaults()),
         Err(error) => Err(error.to_string()),
     }
@@ -111,6 +117,21 @@ fn validate_runtime_operation(input: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+
+const MAX_AGENT_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_agent_request(input: &Value) -> Result<(), String> {
+    validate_runtime_operation(input)?;
+    if serde_json::to_vec(input)
+        .map_err(|error| error.to_string())?
+        .len()
+        > MAX_AGENT_REQUEST_BYTES
+    {
+        return Err("Agent 请求过大".into());
+    }
+    Ok(())
+}
+
 fn extension_request(
     root: &std::path::Path,
     mut input: Value,
@@ -334,7 +355,9 @@ async fn persist_settings(app: &AppHandle, config: &Value, previous: &Value) -> 
     if config == previous {
         return Ok(());
     }
-    if config["commandsEnabled"] != previous["commandsEnabled"] || config["allowedExecutables"] != previous["allowedExecutables"] {
+    if config["commandsEnabled"] != previous["commandsEnabled"]
+        || config["allowedExecutables"] != previous["allowedExecutables"]
+    {
         crate::session_permissions::reset_terminals()?;
     }
     let path = settings_path(app)?;
@@ -383,9 +406,9 @@ pub async fn agent_runtime_request(
     input: Value,
     request_id: Option<String>,
 ) -> Result<Value, String> {
-    validate_runtime_operation(&input)?;
-    if serde_json::to_vec(&input).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
-        return Err("Agent 请求过大".into());
+    validate_agent_request(&input)?;
+    if input["operation"] == "scope.command.open" {
+        return crate::session_permissions::issue_native_command(&input);
     }
     if input["operation"] == "scope.grant" {
         let path = input["path"]
@@ -443,6 +466,31 @@ mod tests {
             assert!(validate_runtime_operation(&json!({ "operation": operation })).is_ok());
         }
     }
+
+    #[test]
+    fn native_command_permit_requests_respect_the_runtime_size_limit() {
+        let small = json!({
+            "operation": "scope.command.open",
+            "scopeId": "scope",
+            "callId": "call",
+            "command": "read_text_file_for_agent",
+            "payload": { "filePath": "C:/project/file.e", "maxChars": 10 }
+        });
+        assert!(validate_agent_request(&small).is_ok());
+
+        let oversized = json!({
+            "operation": "scope.command.open",
+            "scopeId": "scope",
+            "callId": "call",
+            "command": "write_text_file",
+            "payload": { "content": "x".repeat(MAX_AGENT_REQUEST_BYTES) }
+        });
+        assert_eq!(
+            validate_agent_request(&oversized).unwrap_err(),
+            "Agent 请求过大"
+        );
+    }
+
     #[test]
     fn extension_root_and_configuration_are_owned_by_native_command() {
         let root = std::env::temp_dir().join("eaicoding-native-extensions");

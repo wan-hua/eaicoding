@@ -108,6 +108,7 @@ async function fixture() {
       case 'compile_efile': return { success: true, output_path: args.outputPath };
       case 'agent_runtime_request': {
         if (args.input.operation === 'scope.call.open') return { approvalRequired: false };
+        if (args.input.operation === 'scope.command.open') return { commandId: `fixture-native-${env.calls.length}` };
         if (args.input.operation === 'command.run') return { exitCode: 0, stdout: 'fixture command', stderr: '' };
         if (['scope.update', 'scope.call.approve', 'scope.check', 'scope.call.close'].includes(args.input.operation)) return undefined;
         break;
@@ -426,7 +427,9 @@ await check('real source tools wait for approval before preparing, then use thei
     assert.equal(native.args.filePath, args.path); assert.equal(native.args.expectedHash, args.expected_hash);
     assert.deepEqual(prepared.args.request.paths, [args.path]); assert.equal(prepared.args.request.checkpointId, context.checkpointId);
     const opened = callsFor(env, 'agent_runtime_request').find(call => call.args.input.operation === 'scope.call.open');
-    assert.deepEqual(native.args.agentPermission, { scopeId, callId: opened.args.input.callId });
+    assert.equal(native.args.agentPermission.scopeId, scopeId);
+    assert.equal(native.args.agentPermission.callId, opened.args.input.callId);
+    assert.equal(native.args.agentPermission.commandId, native.args.commandId);
     assert.equal(native.args.requestId, undefined, 'protected native writes must wait for their real reply instead of cancellation-racing invokeTask');
     const approvedIndex = env.calls.findIndex(call => call.args?.input?.operation === 'scope.call.approve');
     assert(approvedIndex >= 0 && approvedIndex < env.calls.indexOf(prepared));

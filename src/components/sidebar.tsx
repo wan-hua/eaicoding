@@ -9,13 +9,14 @@ import {
   Archive,
   ArrowCounterClockwise,
 } from "@phosphor-icons/react";
-import { useCallback, useRef, useState, useMemo } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import { Button } from "@/components/ui/button";
 import { AccountMenu } from "@/components/account-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { useChatStore } from "@/stores/chat";
-import { archiveSession, unarchiveSession, deleteSessionPermanently } from "@/services/session-actions";
+import { useChatStore, workspacePathKey } from "@/stores/chat";
+import { archiveSession, unarchiveSession, deleteSessionPermanently, deleteWorkspacePermanently } from "@/services/session-actions";
+import { getDefaultWorkspace } from "@/services/default-workspace";
 import { getSessionDisplayTitle } from "@/lib/session-title";
 import { cn } from "@/lib/utils";
 
@@ -41,14 +42,26 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
   const setActiveSession = useChatStore((s) => s.setActiveSession);
   const dragging = useRef(false);
   const deleting = useRef(false);
+  const deletingWorkspace = useRef(false);
   const cancelDeleteButton = useRef<HTMLButtonElement>(null);
+  const cancelWorkspaceDeleteButton = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [workspaceDeleteTarget, setWorkspaceDeleteTarget] = useState<{ path: string; name: string } | null>(null);
+  const [defaultWorkspace, setDefaultWorkspace] = useState("");
+  const [workspaceDeleteBusy, setWorkspaceDeleteBusy] = useState(false);
+  const [workspaceDeleteError, setWorkspaceDeleteError] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const archivedCount = sessions.filter(session => session.archivedAt !== undefined).length;
+  const workspaceDeleteSessionCount = workspaceDeleteTarget
+    ? sessions.filter(session => {
+      const effectiveWorkspace = session.workspacePath ?? defaultWorkspace;
+      return Boolean(effectiveWorkspace) && workspacePathKey(effectiveWorkspace) === workspacePathKey(workspaceDeleteTarget.path);
+    }).length
+    : 0;
   const groups = useMemo(() => {
     const grouped = new Map<string, typeof sessions>();
     const needle = query.trim().toLowerCase();
@@ -75,15 +88,16 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
 
   const handleNew = () => {
     const workspace = sessions.find(session => session.id === activeSessionId)?.workspacePath;
-    const id = createSession();
-    if (workspace) useChatStore.getState().setWorkspace(id, workspace);
-    setShowArchived(false);
-    setActiveSession(id);
+    try {
+      const id = createSession(undefined, workspace);
+      setShowArchived(false);
+      setActiveSession(id);
+    } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
   };
 
   const handleNewInWorkspace = (workspace: string) => {
-    const id = createSession();
-    if (workspace) useChatStore.getState().setWorkspace(id, workspace);
+    try { createSession(undefined, workspace); }
+    catch (error) { toast.error(error instanceof Error ? error.message : String(error)); return; }
     setShowArchived(false);
     setCollapsed(previous => {
       if (!previous.has(workspace)) return previous;
@@ -92,6 +106,18 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
       return next;
     });
   };
+
+  const openWorkspaceDelete = async (path: string, name: string) => {
+    try {
+      setDefaultWorkspace(await getDefaultWorkspace());
+      setWorkspaceDeleteError("");
+      setWorkspaceDeleteTarget({ path, name });
+    } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
+  };
+
+  useEffect(() => {
+    void getDefaultWorkspace().then(setDefaultWorkspace).catch(error => toast.error(`读取默认工作区失败：${String(error)}`));
+  }, []);
 
   const handleArchive = async (id: string) => {
     try {
@@ -113,6 +139,16 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
     finally { deleting.current = false; setDeleteBusy(false); }
   };
   const closeDelete = () => { if (!deleting.current) { setDeleteTarget(null); setDeleteError(""); } };
+  const confirmDeleteWorkspace = async () => {
+    if (!workspaceDeleteTarget || deletingWorkspace.current) return;
+    deletingWorkspace.current = true; setWorkspaceDeleteBusy(true); setWorkspaceDeleteError("");
+    try {
+      await deleteWorkspacePermanently(workspaceDeleteTarget.path);
+      setWorkspaceDeleteTarget(null); toast.success("工作区及其数据已删除");
+    } catch (error) { setWorkspaceDeleteError(error instanceof Error ? error.message : String(error)); }
+    finally { deletingWorkspace.current = false; setWorkspaceDeleteBusy(false); }
+  };
+  const closeWorkspaceDelete = () => { if (!deletingWorkspace.current) { setWorkspaceDeleteTarget(null); setWorkspaceDeleteError(""); } };
 
   const handleDragStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -161,10 +197,11 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
           <div className="space-y-0.5">
             {groups.map(([workspace, grouped]) => {
             const workspaceName = workspace.split(/[\\/]/).pop() || "默认工作区";
-            return <section key={workspace} className="sidebar-workspace-group">
+            return <section key={workspace} className="sidebar-workspace-group" data-workspace-path={workspace}>
               <div className="sidebar-workspace-row">
                 <button type="button" className="sidebar-group-toggle" aria-expanded={!collapsed.has(workspace)} onClick={() => setCollapsed(previous => { const next = new Set(previous); if (next.has(workspace)) next.delete(workspace); else next.add(workspace); return next; })}><CaretDown size={11} style={{ transform: collapsed.has(workspace) ? "rotate(-90deg)" : undefined }} /><FolderOpen size={14} /><span>{workspaceName}</span><small>{grouped.length}</small></button>
                 {!showArchived && <button type="button" className="sidebar-workspace-add" aria-label={`在 ${workspaceName} 中新建任务`} onClick={() => handleNewInWorkspace(workspace)}><Plus size={13} /></button>}
+                {!showArchived && !!workspace && <Button type="button" variant="ghost" size="icon" className="sidebar-workspace-add sidebar-workspace-delete text-destructive hover:text-destructive" aria-label={`删除工作区 ${workspaceName}`} onClick={() => void openWorkspaceDelete(workspace, workspaceName)}><Trash size={13} /></Button>}
               </div>
               {!collapsed.has(workspace) && grouped.length === 0 && <p className="sidebar-workspace-empty">暂无任务，点击 + 新建</p>}
               {!collapsed.has(workspace) && grouped.map((session) => {
@@ -222,6 +259,24 @@ export function Sidebar({ onOpenSettings, settingsOpen, onAccountOverlayChange, 
             <DialogFooter>
               <Button ref={cancelDeleteButton} type="button" variant="outline" disabled={deleteBusy} onClick={closeDelete}>取消</Button>
               <Button type="button" variant="destructive" disabled={deleteBusy} onClick={() => void confirmDelete()}>{deleteBusy ? "正在删除…" : "确认删除"}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+        <Dialog open={workspaceDeleteTarget !== null} onOpenChange={next => { if (!next) closeWorkspaceDelete(); }}>
+          <DialogContent
+            aria-busy={workspaceDeleteBusy}
+            onOpenAutoFocus={event => { event.preventDefault(); cancelWorkspaceDeleteButton.current?.focus(); }}
+            onEscapeKeyDown={event => { if (deletingWorkspace.current) event.preventDefault(); }}
+            onInteractOutside={event => { if (deletingWorkspace.current) event.preventDefault(); }}
+          >
+            <DialogHeader>
+              <DialogTitle>删除工作区？</DialogTitle>
+              <DialogDescription>将永久删除“{workspaceDeleteTarget?.name}”中的 {workspaceDeleteSessionCount} 个会话、回退历史及应用数据目录中对应的工作区数据。工作区文件夹和项目文件会保留，此操作无法撤销。</DialogDescription>
+            </DialogHeader>
+            {workspaceDeleteError && <p role="alert" className="text-sm text-destructive">{workspaceDeleteError}</p>}
+            <DialogFooter>
+              <Button ref={cancelWorkspaceDeleteButton} type="button" variant="outline" disabled={workspaceDeleteBusy} onClick={closeWorkspaceDelete}>取消</Button>
+              <Button type="button" variant="destructive" disabled={workspaceDeleteBusy} onClick={() => void confirmDeleteWorkspace()}>{workspaceDeleteBusy ? "正在删除…" : "确认删除工作区"}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

@@ -343,6 +343,11 @@ export async function runWorkflowUiTests({ context, origin, screenshots, errors 
             return { approvalRequired, reason: approvalRequired ? '本次调用将写入工作区外的路径' : undefined };
           }
           if (operation === 'scope.call.approve') { const permit = permits.get(input.callId); if (!permit) throw new Error('Missing call permit'); permit.approved = true; return {}; }
+          if (operation === 'scope.command.open') {
+            const permit = permits.get(input.callId);
+            if (!permit?.approved || permit.scopeId !== input.scopeId) throw new Error('Unapproved fixture native command');
+            return { commandId: 'fixture-command-' + input.callId };
+          }
           if (operation === 'scope.call.close') { permits.delete(input.callId); return {}; }
           if (operation === 'scope.close') { scopes.delete(input.scopeId); return {}; }
           return {};

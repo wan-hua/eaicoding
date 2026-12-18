@@ -2,11 +2,11 @@
 
 [文档总览](README.md) · [开发与验证](development.md) · [发布说明索引](releases/README.md)
 
-本文对应 0.2.6，命令默认从仓库根目录的 PowerShell 执行。构建只准备本地附件，Git 提交、标签和 GitHub Release 由维护者另行发布。
+本文对应 0.3.2，命令默认从仓库根目录的 PowerShell 执行。构建只准备本地附件，Git 提交、标签和 GitHub Release 由维护者另行发布。
 
 ## 构建条件
 
-需要 Windows x64、Node.js 22.19 或更新版本、npm、Rust stable、Visual Studio C++ 桌面开发组件与 Windows SDK。使用完整 Node 安装，模型运行时打包会读取 Node 可执行文件同目录的 `LICENSE`。新克隆后先运行 `npm ci`，前端与模型运行时准备由现有 npm 生命周期脚本完成。
+需要 Windows x64、Node.js 22.19+、npm 11.21.3+、Rust stable、Visual Studio C++ 桌面开发组件与 Windows SDK。使用完整 Node 安装，模型运行时打包会读取 Node 可执行文件同目录的 `LICENSE`。新克隆后先运行 `npm ci`，前端与模型运行时准备由现有 npm 生命周期脚本完成。
 
 [Tauri 配置](../src-tauri/tauri.conf.json)在生产构建前执行安装器准备和前端构建，并将易语言工具、模型运行时及许可文件加入发布包。安装器准备需要 x86/x64 C++ 构建能力。e-packager 二进制已随源码供应，只有重建该工具时才需[e-packager 说明](e-packager.md#重建)列出的额外工具集。
 
@@ -30,7 +30,7 @@ New-Item -ItemType Directory -Force src-tauri/resources/eagent-tools/eroot
 
 ## 同步版本与说明
 
-当前版本为 **0.2.6**。发新版本时同步维护：
+当前版本为 **0.3.2**。发新版本时同步维护：
 
 - [package.json](../package.json)的项目版本。
 - [package-lock.json](../package-lock.json)的根版本及根包条目。
@@ -40,6 +40,8 @@ New-Item -ItemType Directory -Force src-tauri/resources/eagent-tools/eroot
 - 对应的 `docs/releases/v<版本>.md`：改动、升级注意、附件用途和本次实际验证范围。
 
 版本号使用 `major.minor.patch`。[发布脚本](../scripts/package-release.mjs)校验 npm、Cargo 清单和 Tauri 配置版本；[便携打包脚本](../scripts/package-portable.mjs)另核对实际 PE 产品版本。脚本不能证明产物包含全部最新改动，复用构建前仍需确认对应源码。
+
+Tauri 构建前生成 `build-info.json`，记录版本、Git 提交、工作区是否有改动、源码变化指纹和构建时间。该文件随安装包与便携包提供，并在“关于”窗口显示提交、干净状态和指纹摘要。使用 `--skip-build` 时，打包脚本会比对构建记录与当前源码，发现源码变化就要求重建。
 
 ## 构建附件
 
@@ -68,19 +70,20 @@ npm run package:release -- --skip-build
 
 便携包使用 Tauri 的生产构建，普通 `cargo build` 不代替发布流程。便携打包会重建当前版本的便携输出子目录；其中不要放手工修改的文件。
 
-以 0.2.6 为例，完整发布命令输出：
+以 0.3.2 为例，完整发布命令输出：
 
 ```text
-release/v0.2.6/
-  EAiCoding_0.2.6_x64-setup.exe
-  EAiCoding_0.2.6_x64-portable.zip
-  EAiCoding_0.2.6_x64-portable/
+release/v0.3.2/
+  EAiCoding_0.3.2_x64-setup.exe
+  EAiCoding_0.3.2_x64-portable.zip
+  EAiCoding_0.3.2_x64-portable/
   e.zip
   RELEASE_NOTES.md
+  BUILD-INFO.json
   SHA256SUMS.txt
 ```
 
-安装包的原始输出位于 `src-tauri/target/release/bundle/nsis/`。便携目录包含 `EAiCoding.exe`、`eagent-tools/`、`model-runtime/`、第三方声明和许可目录；分发时保留完整结构。用户设置和会话位于本机用户目录，不随便携目录迁移。
+安装包的原始输出位于 `src-tauri/target/release/bundle/nsis/`。便携目录包含 `EAiCoding.exe`、`build-info.json`、`eagent-tools/`、`model-runtime/`、第三方声明和许可目录；分发时保留完整结构。用户设置和会话位于本机用户目录，不随便携目录迁移。
 
 ## 安装器定向检查
 
@@ -101,9 +104,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-path.
 发布脚本为安装包、便携 ZIP、独立环境包和发布说明生成 `SHA256SUMS.txt`。可用 PowerShell 获取实际哈希，并与清单中的同名条目比较：
 
 ```powershell
-Get-FileHash release/v0.2.6/EAiCoding_0.2.6_x64-setup.exe -Algorithm SHA256
-Get-FileHash release/v0.2.6/EAiCoding_0.2.6_x64-portable.zip -Algorithm SHA256
-Get-FileHash release/v0.2.6/e.zip -Algorithm SHA256
+Get-FileHash release/v0.3.2/EAiCoding_0.3.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash release/v0.3.2/EAiCoding_0.3.2_x64-portable.zip -Algorithm SHA256
+Get-FileHash release/v0.3.2/e.zip -Algorithm SHA256
 ```
 
 还应按改动范围检查产品版本、安装器与 ZIP 完整性、随包工具和运行时许可，以及实际运行行为。历史验证见各版发布说明，不把旧测试结果写成本次执行。工具链可能触发启发式检测，复核时同时提供发布来源、校验值与[第三方组件说明](../THIRD_PARTY_NOTICES.md)。

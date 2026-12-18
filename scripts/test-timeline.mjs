@@ -191,6 +191,8 @@ test('model-facing Timeline schemas retain exact execution constraints and actio
   const definitions = new Map(api.TIMELINE_TOOL_DEFINITIONS.map(tool => [tool.name, tool.parameters]));
   const validators = new Map([...definitions].map(([name, schema]) => [name, ajv.compile(schema)]));
   const accepts = (name, value) => validators.get(name)(value);
+  const modelReadSchema = api.toolJsonSchema(definitions.get('timeline_read'), true);
+  const acceptsModelRead = ajv.compile(modelReadSchema);
   const task = definitions.get('timeline_tasks').properties.tasks;
   assert.equal(task.minItems, 1); assert.equal(task.maxItems, 1000); assert.equal(task.items.additionalProperties, false);
   assert.deepEqual(task.items.properties.done.items, [{ type: 'number', minimum: 0 }, { type: 'number', exclusiveMinimum: 0 }]);
@@ -202,8 +204,15 @@ test('model-facing Timeline schemas retain exact execution constraints and actio
     ['timeline_tasks', { tasks: [{ id: '/', title: 'Slash', parent: null, done: [0, 1], weight: 0.5, description: '', note: '', details: '' }] }],
     ['timeline_tasks', { tasks: [{ id: 'child', parent: '/' }] }],
     ['timeline_pull', { limit: 1000 }],
+    ['timeline_read', {}],
+    ['timeline_read', { tree: 'tree-a' }],
+    ['timeline_read', { tree: 'tree-a', task: 'task-a' }],
+    ['timeline_read', { tree: 'tree-a', status: 'unfinished', limit: 12 }],
+    ['timeline_read', { status: 'active' }],
+    ['timeline_read', { limit: 12 }],
     ['timeline_read', { annotation: noteId(90) }],
     ['timeline_read', { annotation: '12345678-1234-4234-8234-123456789abc' }],
+    ['timeline_read', { report: 'report-a' }],
     ['timeline_read', { tree: '/', status: 'unfinished', limit: 50 }],
     ['timeline_reply', { id: noteId(90), text: 'Verified.' }],
   ];
@@ -223,15 +232,33 @@ test('model-facing Timeline schemas retain exact execution constraints and actio
     ['timeline_read', { report: '' }],
     ['timeline_read', { annotation: 'missing' }],
     ['timeline_read', { annotation: 'note-not-hexadecimal' }],
+    ['timeline_read', { annotation: noteId(90), tree: 'tree-a' }],
+    ['timeline_read', { annotation: noteId(90), task: 'task-a' }],
+    ['timeline_read', { annotation: noteId(90), status: 'unfinished' }],
+    ['timeline_read', { annotation: noteId(90), limit: 12 }],
+    ['timeline_read', { annotation: noteId(90), report: 'report-a' }],
+    ['timeline_read', { report: 'report-a', tree: 'tree-a' }],
+    ['timeline_read', { report: 'report-a', task: 'task-a' }],
+    ['timeline_read', { report: 'report-a', status: 'unfinished' }],
+    ['timeline_read', { report: 'report-a', limit: 12 }],
+    ['timeline_read', { task: 'task-a', status: 'unfinished' }],
+    ['timeline_read', { task: 'task-a', limit: 12 }],
+    ['timeline_read', { annotation: noteId(90), limit: 12, report: 'x', status: 'unfinished', task: 'x', tree: 'tree-a' }],
     ['timeline_read', { status: 'unknown' }],
     ['timeline_read', { limit: 51 }],
     ['timeline_read', { unexpected: true }],
     ['timeline_reply', { id: 'not-a-discussion', text: 'Verified.' }],
     ['timeline_reply', { id: noteId(90), text: '' }],
   ];
-  for (const [name, value] of valid) assert.equal(accepts(name, value), true, name + ': ' + JSON.stringify(validators.get(name).errors));
-  for (const [name, value] of invalid) assert.equal(accepts(name, value), false, name + ' accepted invalid arguments');
-  return { validSchemas: valid.length, rejectedSchemaInputs: invalid.length, exactTuple: true };
+  for (const [name, value] of valid) {
+    assert.equal(accepts(name, value), true, name + ': ' + JSON.stringify(validators.get(name).errors));
+    if (name === 'timeline_read') assert.equal(acceptsModelRead(value), true, 'provider schema rejected ' + JSON.stringify(value) + ': ' + JSON.stringify(acceptsModelRead.errors));
+  }
+  for (const [name, value] of invalid) {
+    assert.equal(accepts(name, value), false, name + ' accepted invalid arguments');
+    if (name === 'timeline_read') assert.equal(acceptsModelRead(value), false, 'provider schema accepted ' + JSON.stringify(value));
+  }
+  return { validSchemas: valid.length, rejectedSchemaInputs: invalid.length, readModesExclusive: true, exactTuple: true };
 });
 
 test('read filters discard empty placeholders without changing IDs, conflicts or saved state', async () => {
@@ -255,8 +282,9 @@ test('read filters discard empty placeholders without changing IDs, conflicts or
   }
   await assert.rejects(api.executeTimelineTool('timeline_read', { annotation: 'not-a-discussion' }, id), /annotation \[invalid_union\].*UUID.*note-/);
   await assert.rejects(api.executeTimelineTool('timeline_reply', { id: 'not-a-discussion', text: 'Reply' }, id), /id \[invalid_union\].*UUID/);
-  await assert.rejects(api.executeTimelineTool('timeline_read', { annotation: notes[0].id, report: report.id }, id), /without other filters/);
-  await assert.rejects(api.executeTimelineTool('timeline_read', { task: 'a', status: 'unfinished' }, id), /either task or a status query/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { annotation: notes[0].id, report: report.id }, id), /exactly one field.*report.*annotation/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { annotation: notes[0].id, limit: 12, report: 'x', status: 'unfinished', task: 'x', tree: selected.id }, id), /exactly one field.*report.*annotation/);
+  await assert.rejects(api.executeTimelineTool('timeline_read', { task: 'a', status: 'unfinished' }, id), /Do not combine task with status or limit/);
   await assert.rejects(api.executeTimelineTool('timeline_read', { task: 'missing' }, id), /Unknown task/);
   await assert.rejects(api.executeTimelineTool('timeline_read', { task: '/' }, id), /Unknown task/);
   await assert.rejects(api.executeTimelineTool('timeline_read', { tree: 0 }, id), /tree \[invalid_type\]/);
@@ -586,7 +614,7 @@ test('host route invalidation cancels manual reports before any coverage or dura
 
 let failed = 0;
 try {
-  await build({ stdin: { contents: ["export * from './src/services/timeline/api';", "export * from './src/services/timeline/tools';", "export * from './src/services/timeline/tasks';", "export * from './src/services/timeline/reports';", "export * from './src/services/timeline/periods';", "export { useChatStore } from './src/stores/chat';", "export { flushChatStorage } from './src/stores/chat-storage';"].join(String.fromCharCode(10)), resolveDir: root, loader: 'ts' },
+  await build({ stdin: { contents: ["export * from './src/services/timeline/api';", "export * from './src/services/timeline/tools';", "export * from './src/services/timeline/tasks';", "export * from './src/services/timeline/reports';", "export * from './src/services/timeline/periods';", "export { toolJsonSchema } from './src/services/agent/tool-json-schema';", "export { useChatStore } from './src/stores/chat';", "export { flushChatStorage } from './src/stores/chat-storage';"].join(String.fromCharCode(10)), resolveDir: root, loader: 'ts' },
     outfile: path.join(temp, 'runtime.mjs'), bundle: true, format: 'esm', platform: 'node', packages: 'external', logLevel: 'silent', tsconfig: path.join(root, 'tsconfig.json'),
     plugins: [{ name: 'isolated-idb', setup(build) {
       build.onResolve({ filter: new RegExp('^@/lib/idb-storage$') }, () => ({ path: 'idb', namespace: 'fixture' }));

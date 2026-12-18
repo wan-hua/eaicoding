@@ -7,7 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
-use crate::eagent_tools::detect_eagent_tools;
+use crate::eagent_tools::detect_eagent_tools_async;
+
+#[path = "ecl_diagnostics.rs"]
+mod ecl_diagnostics;
 
 // ---------------------------------------------------------------------------
 // Cross-platform helper: hide the console window on Windows only.
@@ -485,7 +488,7 @@ fn read_verified_parser_output(
 
 async fn parse_efile_inner(app: AppHandle, file_path: String) -> Result<ParseResult, String> {
     let _environment = crate::env_sync::environment_guard().await;
-    let detected = detect_eagent_tools(app.clone());
+    let detected = detect_eagent_tools_async(app.clone()).await?;
     let exe = detected
         .eparser_exe
         .path
@@ -582,6 +585,27 @@ pub struct CompileResult {
     pub input_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_sha256: Option<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<EclDiagnostic>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct EclDiagnostic {
+    pub severity: String,
+    pub message: String,
+    pub raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assembly: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subprogram: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -844,7 +868,7 @@ async fn export_efile_to_ecode_inner(
     output_dir: Option<String>,
 ) -> Result<ECodeProjectResult, String> {
     let _environment = crate::env_sync::environment_guard().await;
-    let detected = detect_eagent_tools(app.clone());
+    let detected = detect_eagent_tools_async(app.clone()).await?;
     let packager = detected
         .epackager_exe
         .path
@@ -923,7 +947,7 @@ async fn generate_efile_from_ecode_inner(
     output_path: String,
 ) -> Result<ECodeProjectResult, String> {
     let _environment = crate::env_sync::environment_guard().await;
-    let detected = detect_eagent_tools(app.clone());
+    let detected = detect_eagent_tools_async(app.clone()).await?;
     let packager = detected
         .epackager_exe
         .path
@@ -1017,7 +1041,7 @@ async fn generate_efile_from_code_inner(
     module_paths: Option<Vec<String>>,
     work_dir: Option<String>,
 ) -> Result<ECodeProjectResult, String> {
-    let detected = detect_eagent_tools(app.clone());
+    let detected = detect_eagent_tools_async(app.clone()).await?;
 
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1109,7 +1133,7 @@ pub async fn generate_gui_project(
     crate::task_cancel::cancellable(request_id, async {
         let _write = crate::local_files::FILE_WRITE_LOCK.lock().await;
         project.validate()?;
-        let tools = detect_eagent_tools(app.clone());
+        let tools = detect_eagent_tools_async(app.clone()).await?;
         let id = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
         let work_dir = match work_dir.filter(|path| !path.trim().is_empty()) {
             Some(path) => PathBuf::from(path),
@@ -1192,7 +1216,7 @@ async fn compile_efile_inner(
     module_paths: Option<Vec<String>>,
 ) -> Result<CompileResult, String> {
     let _environment = crate::env_sync::compile_guard()?;
-    let detected = detect_eagent_tools(app.clone());
+    let detected = detect_eagent_tools_async(app.clone()).await?;
     let ecl_exe = detected
         .ecl_exe
         .path
@@ -1255,6 +1279,7 @@ async fn compile_efile_inner(
 
     let mut stdout = decode_tool_output_with_preference(&result.stdout, true);
     let mut stderr = decode_tool_output_with_preference(&result.stderr, true);
+    let diagnostics = ecl_diagnostics::parse(&stdout, &stderr);
     let exit_code = result.status.code();
     let status_ok = result.status.success() || matches!(exit_code, Some(1));
     let output_sha256 = hash_nonempty_pe_file(&pending.0).ok();
@@ -1331,6 +1356,7 @@ async fn compile_efile_inner(
         source_path: Some(source.to_string_lossy().to_string()),
         input_sha256: Some(input_sha256),
         output_sha256: success.then(|| output_sha256.unwrap_or_default()),
+        diagnostics,
     })
 }
 

@@ -77,7 +77,13 @@ try {
   server=createServer((request,response)=>{response.setHeader('Cache-Control','no-store');if(request.url==='/fixture.js'){response.setHeader('Content-Type','text/javascript');response.end(script);}else {response.setHeader('Content-Type','text/html');response.end('<!doctype html><script type="module" src="/fixture.js"></script>');}});
   await new Promise(done=>server.listen(0,'127.0.0.1',done));
   const playwrightPath=process.env.EAICODING_PLAYWRIGHT_MODULE;
-  const {chromium}=playwrightPath ? await import(playwrightPath.startsWith('file:')?playwrightPath:pathToFileURL(path.resolve(playwrightPath)).href) : await import('playwright').catch(()=>import(pathToFileURL('D:/Programs/nodejs/node_cache/_npx/411d535eabdf86de/node_modules/playwright/index.mjs').href));
+  let playwright;
+  try {
+    playwright=await import(playwrightPath ? (playwrightPath.startsWith('file:') ? playwrightPath : pathToFileURL(path.resolve(playwrightPath)).href) : 'playwright');
+  } catch (cause) {
+    throw new Error('Playwright is required for this browser test. Install it in the project or set EAICODING_PLAYWRIGHT_MODULE to its absolute entry path.', { cause });
+  }
+  const {chromium}=playwright;
   browser=await chromium.launch({headless:true});
   const context=await browser.newContext();
   const page=await context.newPage();

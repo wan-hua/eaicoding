@@ -63,14 +63,14 @@ impl Deletion {
 }
 
 /// Preflight every workspace before removing any checkpoint; pending GC markers make a partial deletion retryable.
-pub(super) fn delete_session(data_root: &Path, session_id: &str) -> Result<()> {
+fn plan_session_deletion(data_root: &Path, session_id: &str) -> Result<Vec<Deletion>> {
     if session_id.is_empty() {
         return Err("history_invalid_session: 删除历史需要会话标识".into());
     }
     let root = canonical_target(&data_root.join("history"))?;
     let directories = match fs::read_dir(&root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(error(
                 "history_delete_scan_failed: 历史目录读取失败，请重试删除",
@@ -191,7 +191,15 @@ pub(super) fn delete_session(data_root: &Path, session_id: &str) -> Result<()> {
             has_checkpoints,
         });
     }
-    for deletion in deletions {
+    Ok(deletions)
+}
+
+pub(super) fn preflight_delete_session(data_root: &Path, session_id: &str) -> Result<()> {
+    plan_session_deletion(data_root, session_id).map(|_| ())
+}
+
+pub(super) fn delete_session(data_root: &Path, session_id: &str) -> Result<()> {
+    for deletion in plan_session_deletion(data_root, session_id)? {
         deletion.apply(session_id).map_err(|e| {
             error(
                 "history_delete_incomplete: 会话历史尚未全部清理，请重试删除",

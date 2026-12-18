@@ -16,7 +16,7 @@ try {
  const marker='PRIVATE_METHOD_IN_MIDDLE';
  const output='首'.repeat(16000)+marker+'尾'.repeat(16000);
  let nativeCalls=0;
- mockIPC((cmd)=>{assert.equal(cmd,'parse_efile');nativeCalls++;return {success:true,output,summary:null,error:null,output_path:'D:/fixture/current.txt',input_sha256:'a'.repeat(64),output_sha256:'b'.repeat(64)};});
+ mockIPC((cmd)=>{if(cmd==='sync_easy_language_env')return null;assert.equal(cmd,'parse_efile');nativeCalls++;return {success:true,output,summary:null,error:null,output_path:'D:/fixture/current.txt',input_sha256:'a'.repeat(64),output_sha256:'b'.repeat(64)};});
  const content=await api.TOOL_REGISTRY.parse_efile.executor({target_path:'D:/fixture/project.e'},{userInput:'解析',sessionId:null,allowDialog:false});
  assert.equal(nativeCalls,1);assert.equal(content.output,output);assert(!content.output_excerpt.includes(marker));assert.equal(content.output_path,'D:/fixture/current.txt');
  const result={toolCallId:'parse-one',toolName:'parse_efile',ok:true,content,durationMs:1};

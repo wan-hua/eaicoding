@@ -9,6 +9,8 @@ import { build } from 'esbuild';
 // Production ChatView/stores/runner, native IPC and files in memory, real Chromium IndexedDB.
 // Bundles and browser data live in one isolated .tmp directory and are always removed.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tauriConfig = JSON.parse(await readFile(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+const csp = Object.entries(tauriConfig.app.security.csp).map(([directive, value]) => `${directive} ${value}`).join('; ');
 const projectTmp = path.join(root, '.tmp');
 await mkdir(projectTmp, { recursive: true });
 const temp = await mkdtemp(path.join(projectTmp, 'session-rollback-ui-'));
@@ -175,7 +177,13 @@ async function switchSession(sid) {
 
 try {
   const modulePath = process.env.EAICODING_PLAYWRIGHT_MODULE;
-  const { chromium } = modulePath ? await import(modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : await import('playwright').catch(() => import(pathToFileURL('D:/Programs/nodejs/node_cache/_npx/411d535eabdf86de/node_modules/playwright/index.mjs').href));
+  let playwright;
+  try {
+    playwright = await import(modulePath ? (modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : 'playwright');
+  } catch (cause) {
+    throw new Error('Playwright is required for this browser test. Install it in the project or set EAICODING_PLAYWRIGHT_MODULE to its absolute entry path.', { cause });
+  }
+  const { chromium } = playwright;
   const built = await build({ absWorkingDir: root, bundle: true, platform: 'browser', format: 'esm', target: 'es2022', outdir: path.join(temp, 'bundle'), write: true, logLevel: 'error', tsconfig: path.join(root, 'tsconfig.json'), external: ['@huggingface/transformers'], loader: { '.css': 'empty' }, stdin: { resolveDir: root, sourcefile: 'session-rollback-ui-fixture.tsx', loader: 'tsx', contents: entry } });
   const script = await readFile(path.join(temp, 'bundle/stdin.js'));
   let style = ':root{--background:#fff;--foreground:#222;--card:#fff;--secondary:#eee;--border:#ddd;--muted-foreground:#666;--primary:#176cbd;--accent:#f3f3f3;--font-sans:Arial,sans-serif;--dsw-alias-button-info-fill:#176cbd}*{box-sizing:border-box}html,body,#root{height:100%;margin:0}button{font:inherit}button:disabled{cursor:default}[hidden]{display:none!important}.harness-chat-column{display:flex;flex-direction:column;height:100vh}.chat-message-scroll{flex:1;min-height:0}.flex{display:flex}.flex-col{flex-direction:column}.h-full{height:100%}.min-w-0{min-width:0}.relative{position:relative}.overflow-hidden{overflow:hidden}.shrink-0{flex-shrink:0}.justify-end{justify-content:flex-end}.items-end{align-items:flex-end}.gap-2{gap:8px}.gap-3{gap:12px}.text-sm{font-size:14px}.chat-message-content{padding:24px;margin:auto}.chat-message-content>div{margin-bottom:16px}';
@@ -186,7 +194,7 @@ try {
     response.setHeader('Cache-Control', 'no-store');
     if (request.url === '/fixture.js') { response.setHeader('Content-Type', 'text/javascript'); response.end(script); }
     else if (request.url === '/fixture.css') { response.setHeader('Content-Type', 'text/css'); response.end(style); }
-    else if (request.url === '/') { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Session rollback browser test</title><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script type="module" src="/fixture.js"></script></html>'); }
+    else if (request.url === '/') { response.setHeader('Content-Type', 'text/html'); response.setHeader('Content-Security-Policy', csp); response.end('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Session rollback browser test</title><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script type="module" src="/fixture.js"></script></html>'); }
     else { response.statusCode = request.url === '/favicon.ico' ? 204 : 404; response.end(); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });

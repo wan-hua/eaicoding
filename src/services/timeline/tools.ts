@@ -58,9 +58,17 @@ const publicPatch = patchSchema.omit({ timeShare: true, remaining: true, mode: t
 const tasksArguments = z.object({ tree: treeId.optional(), tasks: z.array(publicPatch).min(1).max(1000) }).strict()
 const pullArguments = z.object({ tree: treeId.optional(), limit: z.number().int().min(1).max(1000).default(12) }).strict()
 const readArguments = z.object({ tree: treeId.optional(), task: taskId.optional(), report: reportId.optional(), annotation: annotationId.optional(), status: z.enum(['unfinished', ...statuses]).optional(), limit: z.number().int().min(1).max(50).optional() }).strict()
+const readModelArguments = z.union([
+  z.object({ tree: treeId.optional() }).strict(),
+  z.object({ tree: treeId.optional(), task: taskId }).strict(),
+  z.object({ tree: treeId.optional(), status: z.enum(['unfinished', ...statuses]), limit: z.number().int().min(1).max(50).optional() }).strict(),
+  z.object({ tree: treeId.optional(), limit: z.number().int().min(1).max(50) }).strict(),
+  z.object({ annotation: annotationId }).strict(),
+  z.object({ report: reportId }).strict(),
+])
 const replyArguments = z.object({ id: annotationId, text: annotationText }).strict()
 
-const argumentSchemas = { timeline_tree: treeArguments, timeline_tasks: tasksArguments, timeline_pull: pullArguments, timeline_read: readArguments, timeline_reply: replyArguments }
+const argumentSchemas = { timeline_tree: treeArguments, timeline_tasks: tasksArguments, timeline_pull: pullArguments, timeline_read: readModelArguments, timeline_reply: replyArguments }
 
 function documentParameter(schema: ToolParameter, documentation?: ParameterDocumentation): ToolParameter {
   if (!documentation) return schema
@@ -172,7 +180,9 @@ export async function executeTimelineTool(name: string, args: Record<string, unk
   }
   const input = parseReadArguments(args)
   if (input.annotation !== undefined || input.report !== undefined) {
-    if ([input.tree, input.task, input.status, input.limit].some(value => value !== undefined) || (input.annotation !== undefined && input.report !== undefined)) throw new Error('Read one report or annotation without other filters')
+    if ([input.tree, input.task, input.status, input.limit].some(value => value !== undefined) || (input.annotation !== undefined && input.report !== undefined)) {
+      throw new Error('Read one report or discussion using exactly one field: {"report":"<report ID>"} or {"annotation":"<discussion ID>"}. Do not include tree, task, status, or limit.')
+    }
     if (input.annotation !== undefined) {
       const annotation = view.annotations.find(note => note.id === input.annotation)
       if (!annotation) throw new Error('Unknown user annotation')
@@ -189,7 +199,7 @@ export async function executeTimelineTool(name: string, args: Record<string, unk
   if (input.tree !== undefined && !tree) throw new Error('Unknown task tree')
   const readable = tree ? readableTree(tree) : null
   if (input.status !== undefined || input.limit !== undefined) {
-    if (input.task !== undefined) throw new Error('Use either task or a status query')
+    if (input.task !== undefined) throw new Error('Use either {"tree":"<tree ID>","task":"<task ID>"} for task details or a status/limit leaf query. Do not combine task with status or limit.')
     const status = input.status ?? 'unfinished', limit = input.limit ?? 12
     const tasks = readable?.tasks.filter(task => task.kind === 'leaf' && (status === 'unfinished' ? !['done', 'retired'].includes(task.status) : task.status === status)).sort((a, b) => (a.effectivePriority ?? 'P4').localeCompare(b.effectivePriority ?? 'P4')) ?? []
     return { tree: readable ? { id: readable.id, title: readable.title, progress: readable.progress } : null,

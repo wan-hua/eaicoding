@@ -1,12 +1,15 @@
 import { build } from 'esbuild';
-import { copyFile, mkdir, writeFile, readFile, readdir } from 'node:fs/promises';
+import { copyFile, mkdir, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { catalog } from '../runtime/model-runtime.mjs';
 const destination = 'src-tauri/target/model-runtime';
 await mkdir(destination, { recursive: true });
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Windows x64 打包需要同架构的 Node.js。');
-if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('模型认证运行时需要 Node.js 22.19 或更新版本。');
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 19)) {
+  throw new Error('模型认证运行时需要 Node.js 22.19 或更新版本。');
+}
 const result = await build({ entryPoints: ['runtime/host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/host.cjs', metafile: true, logLevel: 'warning' });
 const agentResult = await build({ entryPoints: ['runtime/agent-host.mjs'], bundle: true, platform: 'node', target: 'node22', format: 'cjs', outfile: destination + '/agent-host.cjs', metafile: true, logLevel: 'warning' });
 await copyFile(process.execPath, destination + '/node.exe');
@@ -34,6 +37,5 @@ for (const root of roots) {
 await writeFile(destination + '/THIRD-PARTY-LICENSES.txt', notices.join('\n'));
 await writeFile('src/lib/provider-auth-catalog.json', JSON.stringify(catalog));
 await writeFile(destination + '/manifest.json', JSON.stringify({ node: process.versions.node, piAI: '1.1.0', sha256: createHash('sha256').update(await readFile(destination + '/host.cjs')).digest('hex') }, null, 2));
-await mkdir('.tmp', { recursive: true });
-await writeFile('.tmp/model-runtime-metafile.json', JSON.stringify(result.metafile));
+await rm('.tmp/model-runtime-metafile.json', { force: true });
 console.log('Prepared bundled model runtime: Node ' + process.versions.node + ', ' + catalog.length + ' providers.');

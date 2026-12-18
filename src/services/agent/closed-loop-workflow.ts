@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { invokeHistoryNative } from '@/services/session-history';
-import { invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
+import { bindAgentNativeCommand, invokeTask as nativeInvokeTask, throwIfAborted } from "@/services/tauri-task";
 import { useSettingsStore } from "@/stores/settings";
 import { isECodeBackendPath, isECodeTextSourcePath } from "./ecode-paths";
 import {
@@ -9,6 +9,7 @@ import {
 } from "@/services/agent/epl-syntax";
 import type {
   CompileResult,
+  EclDiagnostic,
   ECodeBaselineBuildResult,
   ECodeContextPackResult,
   ECodeProjectAnalysisResult,
@@ -24,7 +25,8 @@ import { withAgentPermission } from '@/services/permissions';
 function invokeTask<T>(command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const permission = withAgentPermission({}, signal);
   return invokeHistoryNative(command, args, signal, (resolved, protectedWrite) => protectedWrite
-    ? invoke<T>(command, { ...resolved, ...permission })
+    ? bindAgentNativeCommand(command, { ...resolved, ...permission }, signal)
+      .then((authorized) => invoke<T>(command, authorized))
     : nativeInvokeTask<T>(command, { ...resolved, ...permission }, signal));
 }
 
@@ -36,6 +38,7 @@ export interface ClosedLoopWorkflowDeps {
     ecodeDir: string,
     includeModules: boolean,
     maxFiles: number | null,
+    signal?: AbortSignal,
   ) => Promise<ECodeProjectAnalysisResult>;
   buildContextPack: (
     ecodeDir: string,
@@ -43,6 +46,8 @@ export interface ClosedLoopWorkflowDeps {
     includeModules: boolean,
     maxFiles: number | null,
     maxSnippets: number | null,
+    signal?: AbortSignal,
+    analysisMaxFiles?: number | null,
   ) => Promise<ECodeContextPackResult>;
 }
 
@@ -56,6 +61,7 @@ export interface ClosedLoopWorkflowInput {
   modulePaths?: string[];
   staticLink?: boolean;
   runBaseline?: boolean;
+  continueOnBaselineFailure?: boolean;
   sourceOutputPath?: string | null;
   exeOutputPath?: string | null;
   onStatus?: (status: string) => void;
@@ -373,11 +379,11 @@ function makeDiffPreview(before: string, after: string): {
   };
 }
 
-async function readTextFile(filePath: string, maxChars: number): Promise<ReadFileResult> {
-  return invoke<ReadFileResult>("read_text_file_for_agent", {
+async function readTextFile(filePath: string, maxChars: number, signal?: AbortSignal): Promise<ReadFileResult> {
+  return invokeTask<ReadFileResult>("read_text_file_for_agent", {
     filePath,
     maxChars,
-  });
+  }, signal);
 }
 
 async function writeTextFile(
@@ -388,7 +394,7 @@ async function writeTextFile(
 ): Promise<WriteTextResult> {
   let expectedHash: string | null = null;
   try {
-    const current = await readTextFile(filePath, 1);
+    const current = await readTextFile(filePath, 1, signal);
     if (!current.code_hash) throw new Error("workflow_state_hash_missing");
     expectedHash = current.code_hash;
   } catch (error) {
@@ -539,8 +545,8 @@ async function readSnapshot(path: string, workflowId: string, ecodeDir: string, 
 async function writeWorkflowState(state: ClosedLoopWorkflowState, signal?: AbortSignal): Promise<string> {
   await writeTextFile(state.statePath, JSON.stringify(state, null, 2), "utf-8", signal); return state.statePath;
 }
-async function readWorkflowState(path: string): Promise<ClosedLoopWorkflowState> {
-  const read = await readTextFile(path, SNAPSHOT_READ_MAX_CHARS);
+async function readWorkflowState(path: string, signal?: AbortSignal): Promise<ClosedLoopWorkflowState> {
+  const read = await readTextFile(path, SNAPSHOT_READ_MAX_CHARS, signal);
   if (read.truncated) throw new Error(`workflow_state_truncated:${path}`);
   const state = JSON.parse(read.content) as ClosedLoopWorkflowState;
   if (!state || typeof state.workflowId !== "string" || typeof state.ecodeDir !== "string" || typeof state.snapshotPath !== "string" || typeof state.statePath !== "string" || !Array.isArray(state.modulePaths)) throw new Error(`workflow_state_invalid:${path}`);
@@ -549,18 +555,18 @@ async function readWorkflowState(path: string): Promise<ClosedLoopWorkflowState>
       || !sameIdentityPath(state.snapshotPath, snapshotPathFor(state.ecodeDir, state.workflowId))) throw new Error("workflow_state_path_mismatch");
   return state;
 }
-async function maybeReadWorkflowState(input: {workflowStatePath?: string | null; ecodeDir?: string | null; workflowId?: string | null}): Promise<ClosedLoopWorkflowState | null> {
+async function maybeReadWorkflowState(input: {workflowStatePath?: string | null; ecodeDir?: string | null; workflowId?: string | null}, signal?: AbortSignal): Promise<ClosedLoopWorkflowState | null> {
   const explicit = input.workflowStatePath?.trim();
   if (input.workflowId) checkWorkflowId(input.workflowId);
   const path = explicit || (input.ecodeDir && input.workflowId ? statePathFor(input.ecodeDir, input.workflowId) : null);
   if (!path) return null;
-  try { return await readWorkflowState(path); } catch (error) {
+  try { return await readWorkflowState(path, signal); } catch (error) {
     if (!explicit && /not_found:/.test(String(error))) return null;
     throw error;
   }
 }
 async function resolveWorkflowIdentity(input: ClosedLoopFinishInput | ClosedLoopRestoreInput) {
-  const state = await maybeReadWorkflowState(input);
+  const state = await maybeReadWorkflowState(input, input.signal);
   if (state && ((input.workflowId && input.workflowId !== state.workflowId) || (input.ecodeDir && !sameIdentityPath(input.ecodeDir, state.ecodeDir))
       || (input.snapshotPath && !sameIdentityPath(input.snapshotPath, state.snapshotPath)))) throw new Error("workflow_input_state_identity_mismatch");
   const workflowId = input.workflowId?.trim() || state?.workflowId;
@@ -594,6 +600,7 @@ async function buildECodeProjectForWorkflow(input: {
     return {
       success: false,
       ecode_dir: input.ecodeDir,
+      diagnostics: [],
       stage: "ecode_to_efile",
       source_path: generated.output_path,
       output_path: null,
@@ -624,6 +631,7 @@ async function buildECodeProjectForWorkflow(input: {
   return {
     success: compiled.success,
     ecode_dir: input.ecodeDir,
+    diagnostics: compiled.diagnostics ?? [],
     stage: compiled.success ? "done" : "ecl_compile",
     source_path: generated.output_path,
     output_path: compiled.output_path,
@@ -635,7 +643,11 @@ async function buildECodeProjectForWorkflow(input: {
     },
     compiled: {
       success: compiled.success,
+      source_path: compiled.source_path ?? generated.output_path,
       output_path: compiled.output_path,
+      input_sha256: compiled.input_sha256,
+      output_sha256: compiled.output_sha256,
+      diagnostics: compiled.diagnostics ?? [],
       stdout: trimOutput(compiled.stdout, 2_500),
       stderr: trimOutput(compiled.stderr, 5_000),
     },
@@ -653,6 +665,7 @@ function baselineFromBuild(input: {
 }): ECodeBaselineBuildResult {
   return {
     success: input.build.success,
+    diagnostics: input.build.diagnostics ?? [],
     source_path: input.sourcePath || input.ecodeDir,
     ecode_dir: input.ecodeDir,
     output_path: input.build.output_path,
@@ -688,6 +701,12 @@ function recommendedReadsFrom(
   ]).slice(0, 16);
 }
 
+function formatCompilerDiagnostics(diagnostics: EclDiagnostic[] = []): string {
+  if (!diagnostics.length) return "";
+  const details = diagnostics.slice(0, 12).map(diagnostic => JSON.stringify(diagnostic));
+  return `ecl diagnostics with compiler-reported coordinates\n${trimOutput(details.join("\n"), 4_000)}`;
+}
+
 function makeStartInstruction(result: {
   ready: boolean;
   snapshotComplete: boolean;
@@ -699,6 +718,7 @@ function makeStartInstruction(result: {
       "STOP before editing source.",
       "The original project baseline did not compile/regenerate successfully.",
       "Ask the user to provide missing .ec modules or fix the EasyLanguage/ecl environment, then run start_project_closed_loop again.",
+      formatCompilerDiagnostics(result.baseline?.diagnostics),
       result.baseline?.stderr ? `Key stderr:\n${trimOutput(result.baseline.stderr, 1_200)}` : "",
     ].filter(Boolean).join("\n");
   }
@@ -706,8 +726,12 @@ function makeStartInstruction(result: {
     .slice(0, 8)
     .map((path, index) => `${index + 1}. ${path}`)
     .join("\n");
+  const baselineNote = result.baseline && !result.baseline.success
+    ? "The unmodified project failed its baseline ECL compile. This is pre-existing evidence. Continue only with the requested compile repair, keep the original diagnostics separate from new failures, and do not report the project as building until a later finish_project_closed_loop succeeds."
+    : "";
   return [
     "Closed-loop project workspace is ready.",
+    baselineNote,
     result.snapshotComplete
       ? "A complete rollback snapshot has been captured."
       : "Snapshot is partial because the project has more files than the current map returned; only edit files included in recommended reads/snapshot.",
@@ -733,7 +757,8 @@ function makeRepairInstruction(build: ECodeProjectBuildResult, changedFiles: Clo
     ].filter(Boolean).join("\n");
   }
   return [
-    "ecl compile failed. Use stderr to locate missing modules/support libraries or syntax errors, then read and patch the corresponding src/*.txt source or src/*.xml window and call finish_project_closed_loop again.",
+    "ecl compile failed. Use diagnostics and the original compiler output to locate missing modules/support libraries or syntax errors, then read and patch the corresponding src/*.txt source or src/*.xml window and call finish_project_closed_loop again. Confirm the exported source location by its assembly/subprogram before applying a compiler line number.",
+    formatCompilerDiagnostics(build.diagnostics),
     changed ? `Changed files:\n${changed}` : "No changed file was detected against the snapshot.",
     build.stderr ? `stderr:\n${trimOutput(build.stderr, 2_200)}` : "",
   ].filter(Boolean).join("\n");
@@ -903,14 +928,14 @@ export async function startProjectClosedLoopWorkflow(
         "analyze_ecode_project",
         "Running static project analysis",
         input.onStatus,
-        () => deps.analyzeProject(ecodeDir!, includeModules, maxFiles),
+        () => deps.analyzeProject(ecodeDir!, includeModules, maxFiles, input.signal),
       ),
       stage(
         logs,
         "inspect_ecode_context",
         "Building focused context package",
         input.onStatus,
-        () => deps.buildContextPack(ecodeDir!, goal, includeModules, maxFiles, 16),
+        () => deps.buildContextPack(ecodeDir!, goal, includeModules, maxFiles, 16, input.signal, maxFiles),
       ),
     ]);
 
@@ -951,7 +976,10 @@ export async function startProjectClosedLoopWorkflow(
     await stage(logs, "write_workflow_state", "Writing closed-loop workflow state", input.onStatus, () =>
       writeWorkflowState(state, input.signal));
 
-    const readyForEdit = baseline ? baseline.success : true;
+    const canRepairCompileFailure = input.continueOnBaselineFailure === true
+      && baseline?.success === false
+      && baseline.stage === "ecl_compile";
+    const readyForEdit = baseline ? baseline.success || canRepairCompileFailure : true;
     const recommendedReads = recommendedReadsFrom(projectMap, analysis, contextPack);
 
     return {

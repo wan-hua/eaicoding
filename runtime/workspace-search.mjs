@@ -23,7 +23,7 @@ export const WORKSPACE_SEARCH_LIMITS = Object.freeze({
   maxFileBytes: 8 * 1024 * 1024, maxPageBytes: 32 * 1024 * 1024,
   maxFilesPerPage: 1000, maxEntriesPerPage: 20000, maxLinesPerPage: 100000,
   maxPageMs: 1000, maxOutputChars: 80000, directoryBatchSize: 256, maxDepth: 128,
-  maxSessions: 16, cursorTtlMs: 300000, regexTimeoutMs: 500,
+  maxSessions: 16, cursorTtlMs: 300000, regexTimeoutMs: 500, maxRetainedTextBytes: 16 * 1024 * 1024,
 });
 
 function boundedInteger(value, fallback, maximum, name, minimum = 1) {
@@ -238,12 +238,19 @@ export class WorkspaceSearch {
     this.limits = { ...WORKSPACE_SEARCH_LIMITS };
     for (const [name, maximum] of Object.entries(WORKSPACE_SEARCH_LIMITS)) this.limits[name] = boundedInteger(options[name], maximum, maximum * 4, name);
     if (this.limits.maxPageBytes < this.limits.maxFileBytes || this.limits.maxOutputChars < 8000) throw fail('SEARCH_INVALID_INPUT', '页字节预算不能小于单文件预算，输出预算至少 8000 字符');
-    this.cursors = new Map(); this.states = new Set();
+    this.cursors = new Map(); this.states = new Set(); this.retainedTextBytes = 0;
   }
   clearScope(scopeId) { for (const state of this.states) if (state.config.scopeId === scopeId) this.dispose(state); }
+  releasePendingText(pending) {
+    if (!pending?.retainedTextBytes) return;
+    this.retainedTextBytes -= pending.retainedTextBytes;
+    pending.retainedTextBytes = 0;
+    pending.text = undefined;
+  }
   dispose(state) {
     state.closed = true; state.controller.abort(fail('SEARCH_SCOPE_CLOSED', '搜索作用域已关闭或游标已失效'));
     if (state.token) this.cursors.delete(state.token); this.states.delete(state);
+    this.releasePendingText(state.pending);
     for (const frame of state.stack) if (frame.enumeration) { const directory = frame.enumeration.directory; frame.enumeration = null; void directory.close().catch(() => {}); }
     if (state.validation?.enumeration) { const directory = state.validation.enumeration.directory; state.validation.enumeration = null; void directory.close().catch(() => {}); }
   }
@@ -305,7 +312,7 @@ export class WorkspaceSearch {
           const next = await this.nextFile(state, budget, checkPath, signal, count, report);
           if (next.paused) { reason = next.paused; break; }
           if (!next.file) break;
-          state.pending = { path: next.file, relative: next.relative, offset: 0, line: 1, started: false };
+          state.pending = { path: next.file, relative: next.relative, offset: 0, line: 1, started: false, text: undefined, retainedTextBytes: 0 };
         }
         const pending = state.pending;
         try {
@@ -318,35 +325,44 @@ export class WorkspaceSearch {
           }
           if (Number(info.size) > this.limits.maxFileBytes) { report(pending.path, fail('SEARCH_FILE_TOO_LARGE', '文件为 ' + info.size + ' 字节，超过单文件预算 ' + this.limits.maxFileBytes + ' 字节'), 'oversizedFiles'); state.pending = null; continue; }
           pending.signature = signature;
-          if (page.bytesRead + Number(info.size) > this.limits.maxPageBytes) { reason = 'byteBudget'; break; }
+          if (typeof pending.text !== 'string' && page.bytesRead + Number(info.size) > this.limits.maxPageBytes) { reason = 'byteBudget'; break; }
           if (!pending.started) { pending.started = true; count('filesScanned'); }
-          const bytes = await this.readBounded(pending.path, info, signal); count('bytesRead', bytes.length);
-          const digest = createHash('sha256').update(bytes).digest('hex');
-          if (pending.digest && pending.digest !== digest) throw fail('WORKSPACE_SEARCH_CHANGED', '续查文件内容已变化，请重新搜索：' + slash(pending.path));
-          pending.digest = digest;
-          if (bytes.includes(0)) { state.skipped.binaryFiles++; state.pending = null; continue; }
-          let text, encoding = 'utf8';
-          try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { encoding = 'gbk'; try { text = new TextDecoder('gbk', { fatal: true }).decode(bytes); } catch { report(pending.path, fail('SEARCH_INVALID_ENCODING', '文件既不是有效 UTF-8 也不是有效 GBK'), 'invalidEncoding'); state.pending = null; continue; } }
-          if (!pending.encoding) { pending.encoding = encoding; state.encodings[encoding]++; }
+          let text = pending.text, encoding = pending.encoding ?? 'utf8';
+          if (typeof text !== 'string') {
+            const bytes = await this.readBounded(pending.path, info, signal); count('bytesRead', bytes.length);
+            const digest = createHash('sha256').update(bytes).digest('hex');
+            if (pending.digest && pending.digest !== digest) throw fail('WORKSPACE_SEARCH_CHANGED', '续查文件内容已变化，请重新搜索：' + slash(pending.path));
+            pending.digest = digest;
+            if (bytes.includes(0)) { state.skipped.binaryFiles++; state.pending = null; continue; }
+            try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { encoding = 'gbk'; try { text = new TextDecoder('gbk', { fatal: true }).decode(bytes); } catch { report(pending.path, fail('SEARCH_INVALID_ENCODING', '文件既不是有效 UTF-8 也不是有效 GBK'), 'invalidEncoding'); state.pending = null; continue; } }
+            if (!pending.encoding) { pending.encoding = encoding; state.encodings[encoding]++; }
+          }
           const task = { text, offset: pending.offset, line: pending.line, path: slash(pending.path), encoding, caseSensitive: state.config.caseSensitive, contextLines: state.config.contextLines, maxMatches: state.config.limit - results.length, maxLines: this.limits.maxLinesPerPage - page.linesScanned, maxOutputChars: this.limits.maxOutputChars - budget.outputChars, outputNonEmpty: results.length > 0, deadline: budget.deadline };
           if (scanner) task.deadline = Math.min(task.deadline, Date.now() + Math.max(1, Math.floor(this.limits.regexTimeoutMs * 0.75)));
           const scanned = scanner ? await scanner.request({ type: 'scan', task }, signal) : await scanText(task, state.config.caseSensitive ? state.config.query : state.config.query.toLowerCase(), signal);
           results.push(...scanned.matches); budget.outputChars += scanned.outputChars; count('linesScanned', scanned.linesScanned); count('resultsReturned', scanned.matches.length);
           pending.offset = scanned.offset; pending.line = scanned.line;
-          if (scanned.done) { count('filesSearched'); state.pending = null; }
+          if (scanned.linesScanned > 0 || scanned.done) state.validation = null;
+          if (scanned.done) { count('filesSearched'); this.releasePendingText(pending); state.pending = null; }
+          else if (typeof pending.text !== 'string') {
+            const retainedTextBytes = text.length * 2;
+            if (retainedTextBytes <= this.limits.maxRetainedTextBytes - this.retainedTextBytes) {
+              pending.text = text; pending.retainedTextBytes = retainedTextBytes; this.retainedTextBytes += retainedTextBytes;
+            }
+          }
           if (scanned.reason) { reason = scanned.reason; break; }
         } catch (error) {
           signal.throwIfAborted();
           if (error.code?.startsWith('SEARCH_REGEX') || ['WORKSPACE_SEARCH_CHANGED', 'SEARCH_OUTPUT_LIMIT', 'SEARCH_INVALID_REGEX'].includes(error.code)) throw error;
           if (pending.digest) throw fail('WORKSPACE_SEARCH_CHANGED', '续查文件已变化或不可访问，请重新搜索：' + slash(pending.path) + '；' + error.message);
-          report(pending.path, error, error.code === 'SEARCH_SYMLINK' ? 'symbolicLinks' : 'unreadableFiles'); state.pending = null;
+          report(pending.path, error, error.code === 'SEARCH_SYMLINK' ? 'symbolicLinks' : 'unreadableFiles'); this.releasePendingText(pending); state.pending = null;
         }
       }
       signal.throwIfAborted();
       const complete = !state.pending && !state.stack.length; let nextCursor = null;
       if (!complete) { nextCursor = randomBytes(24).toString('base64url'); state.token = nextCursor; state.expires = Date.now() + this.limits.cursorTtlMs; this.cursors.set(nextCursor, state); }
       const omitted = state.skipped.oversizedFiles + state.skipped.unreadableFiles + state.skipped.unreadableDirectories + state.skipped.depthLimit + state.skipped.invalidEncoding;
-      const coverage = { ...state.counts, skipped: { ...state.skipped }, encodings: { ...state.encodings }, complete, exhaustive: complete && omitted === 0, stopReason: complete ? 'complete' : reason ?? 'pageBudget', page: { ...page, elapsedMs: Date.now() - budget.started }, limits: { ...this.limits }, consistency: { mode: 'live', activeDirectoriesAndPartialFilesValidated: true, completedFilesRevalidated: false, notice: '分页会校验活动目录和续扫文件；已扫描完的文件不会重读。需要同一时刻的全工程快照时，请在搜索期间暂停修改。' }, ordering: 'depth-first; path components sorted by UTF-16 code units', cursorExpiresAt: nextCursor ? new Date(state.expires).toISOString() : null };
+      const coverage = { ...state.counts, skipped: { ...state.skipped }, encodings: { ...state.encodings }, complete, exhaustive: complete && omitted === 0, stopReason: complete ? 'complete' : reason ?? 'pageBudget', page: { ...page, elapsedMs: Date.now() - budget.started }, limits: { ...this.limits }, consistency: { mode: 'live', activeDirectoriesAndPartialFilesValidated: true, completedFilesRevalidated: false, partialFileCacheBudgetBytes: this.limits.maxRetainedTextBytes, notice: '分页会校验活动目录和续扫文件的文件系统签名。在可用内存预算内，未完成文件会复用首次完整读取并校验后的文本；已扫描完的文件不会重读。需要同一时刻的全工程快照时，请在搜索期间暂停修改。' }, ordering: 'depth-first; path components sorted by UTF-16 code units', cursorExpiresAt: nextCursor ? new Date(state.expires).toISOString() : null };
       const response = { [kind === 'search' ? 'matches' : 'files']: results, filesScanned: page.filesScanned, truncated: !complete || omitted > 0, errors, nextCursor, coverage };
       if (complete) this.dispose(state); return response;
     } catch (error) { this.dispose(state); throw error; } finally { state.busy = false; if (scanner) await scanner.close(); }
@@ -376,11 +392,11 @@ export class WorkspaceSearch {
           }
         } catch (error) {
           signal.throwIfAborted(); if (error.code === 'WORKSPACE_SEARCH_CHANGED') throw error;
-          report(frame.path, error, 'unreadableDirectories'); if (frame.enumeration) { await frame.enumeration.directory.close().catch(() => {}); frame.enumeration = null; } state.stack.pop(); continue;
+          report(frame.path, error, 'unreadableDirectories'); if (frame.enumeration) { await frame.enumeration.directory.close().catch(() => {}); frame.enumeration = null; } state.stack.pop(); state.validation = null; continue;
         }
-        if (!frame.batch.length) { state.stack.pop(); continue; }
+        if (!frame.batch.length) { state.stack.pop(); state.validation = null; continue; }
       }
-      const entry = frame.batch[frame.index++]; frame.after = entry.name;
+      const entry = frame.batch[frame.index++]; frame.after = entry.name; state.validation = null;
       const file = path.join(frame.path, entry.name), relative = frame.relative ? frame.relative + '/' + entry.name : entry.name;
       if (entry.isSymbolicLink()) { state.skipped.symbolicLinks++; continue; }
       if (entry.isDirectory()) {
@@ -401,7 +417,8 @@ export class WorkspaceSearch {
   async validateContinuation(state, budget, checkPath, signal, count) {
     // Directory timestamps alone miss changes on NTFS. Validate an order-independent
     // name/type digest, streaming within the same page budgets and retaining progress.
-    const validation = state.validation ??= { index: 0, enumeration: null };
+    const validation = state.validation ??= { index: 0, enumeration: null, complete: false };
+    if (validation.complete) return null;
     while (validation.index < state.stack.length) {
       signal.throwIfAborted(); const frame = state.stack[validation.index];
       if (!frame.contentSignature) { validation.index++; continue; }
@@ -419,7 +436,7 @@ export class WorkspaceSearch {
         count('directoryEntriesRead'); digestEntry(validation.enumeration.digest, entry);
       }
     }
-    state.validation = null; return null;
+    validation.complete = true; return null;
   }
   async readBounded(file, before, signal) {
     const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
@@ -7,6 +7,8 @@ import { build } from 'esbuild';
 // Run with node scripts/test-model-providers-ui.mjs. Native IPC and all HTTP responses are mocked.
 // Mount the production ModelSettings entry, including the official account editor, with real IndexedDB.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tauriConfig = JSON.parse(await readFile(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+const csp = Object.entries(tauriConfig.app.security.csp).map(([directive, value]) => `${directive} ${value}`).join('; ');
 const projectTmp = path.join(root, '.tmp');
 await mkdir(projectTmp, { recursive: true });
 const temp = await mkdtemp(path.join(projectTmp, 'model-providers-ui-'));
@@ -24,14 +26,15 @@ const entry = [
   "import { mockIPC } from '@tauri-apps/api/mocks';",
   "import './src/styles/harness.css';",
   "import './src/styles/settings.css';",
-  "const control = { calls: [], failSave: false };",
-  "mockIPC((command, args) => {",
+  "const control = { calls: [], failSave: false, holdDiscovery: false, releaseDiscovery: null };",
+  "mockIPC(async (command, args) => {",
   "  control.calls.push({ command, args: structuredClone(args) });",
   "  if (command === 'model_provider_status') return {};",
   "  if (command === 'deepseek_account_status') return { signedIn: true };",
   "  if (command === 'model_provider_save' && control.failSave) throw new Error('Offline save failure');",
   "  if (command === 'encrypt_secret') return 'encrypted-fixture';",
-  "  if (command === 'model_runtime_run' || command === 'llm_proxy_request' || command === 'llm_proxy_stream') throw new Error('Unexpected model request');",
+  "  if (command === 'model_runtime_run') { if (args.input.operation !== 'discover') throw new Error('Unexpected model request'); if (control.holdDiscovery) { control.holdDiscovery = false; await new Promise(resolve => { control.releaseDiscovery = resolve; }); } return [{ id: 'discovered-native-model', name: 'Discovered native model', contextWindow: 32000, maxTokens: 4000 }]; }",
+  "  if (command === 'llm_proxy_request' || command === 'llm_proxy_stream') throw new Error('Unexpected model request');",
   "  return null;",
   "}, { shouldMockEvents: true });",
   "const { useSettingsStore: settings, DEFAULT_PROVIDER_PROFILE } = await import('./src/stores/settings');",
@@ -75,7 +78,13 @@ async function submit(scope) {
 
 try {
   const modulePath = process.env.EAICODING_PLAYWRIGHT_MODULE;
-  const { chromium } = modulePath ? await import(modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : await import('playwright').catch(() => import(pathToFileURL('D:/Programs/nodejs/node_cache/_npx/411d535eabdf86de/node_modules/playwright/index.mjs').href));
+  let playwright;
+  try {
+    playwright = await import(modulePath ? (modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : 'playwright');
+  } catch (cause) {
+    throw new Error('Playwright is required for this browser test. Install it in the project or set EAICODING_PLAYWRIGHT_MODULE to its absolute entry path.', { cause });
+  }
+  const { chromium } = playwright;
   const built = await build({ absWorkingDir: root, bundle: true, platform: 'browser', format: 'esm', target: 'es2022', write: false, logLevel: 'error', tsconfig: path.join(root, 'tsconfig.json'), outfile: path.join(temp, 'fixture.js'), stdin: { resolveDir: root, sourcefile: 'model-providers-ui-fixture.tsx', loader: 'tsx', contents: entry } });
   const script = built.outputFiles.find(file => file.path.endsWith('.js')).text;
   const style = ':root{--background:#fff;--foreground:#222;--card:#fff;--secondary:#f4f4f4;--border:#ddd;--muted-foreground:#666;--primary:#176cbd;--primary-foreground:#fff;--input:#ccc;--accent:#eee;--destructive:#c03030;--font-sans:Arial,sans-serif}*{box-sizing:border-box}body{margin:0;font:14px Arial,sans-serif}button,input,select{font:inherit}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}[hidden]{display:none!important}' + built.outputFiles.find(file => file.path.endsWith('.css')).text;
@@ -83,7 +92,7 @@ try {
   context.setDefaultTimeout(10000);
   await context.route('**/*', route => {
     const url = route.request().url();
-    if (url === origin + '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Provider retry settings browser test</title><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script type="module" src="/fixture.js"></script></html>' });
+    if (url === origin + '/') return route.fulfill({ contentType: 'text/html', headers: { 'content-security-policy': csp }, body: '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Provider retry settings browser test</title><link rel="stylesheet" href="/fixture.css"><div id="root"></div><script type="module" src="/fixture.js"></script></html>' });
     if (url === origin + '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: script });
     if (url === origin + '/fixture.css') return route.fulfill({ contentType: 'text/css', body: style });
     if (url === origin + '/favicon.ico') return route.fulfill({ status: 204 });
@@ -158,6 +167,28 @@ try {
     await submit(native); assert.deepEqual((await profile('native')).retryPolicy, { mode: 'always', backoff });
   });
 
+  await test('native discovery keeps the editor busy until the delayed request settles', async () => {
+    await edit('Anthropic'); const native = row('Anthropic');
+    await native.getByText('自定义设置', { exact: true }).click();
+    await page.evaluate(() => { window.fixture.control.holdDiscovery = true; });
+    const discovery = native.getByRole('button', { name: '获取模型列表', exact: true });
+    await discovery.click();
+    await page.waitForFunction(() => window.fixture.control.releaseDiscovery !== null);
+    assert.equal(await discovery.isDisabled(), true);
+    assert.equal(await native.getByRole('textbox', { name: '模型 ID 1', exact: true }).isDisabled(), true);
+    assert.equal(await native.getByRole('button', { name: '取消', exact: true }).isDisabled(), true);
+    await page.evaluate(() => { window.fixture.control.releaseDiscovery(); window.fixture.control.releaseDiscovery = null; });
+    const candidates = page.getByRole('dialog', { name: '选择要添加的模型', exact: true });
+    await candidates.waitFor();
+    await candidates.getByText('Discovered native model', { exact: false }).waitFor();
+    const operations = await page.evaluate(() => window.fixture.control.calls
+      .filter(item => item.command === 'model_runtime_run')
+      .map(item => item.args.input.operation));
+    assert.deepEqual(operations, ['discover']);
+    await candidates.getByRole('button', { name: '关闭模型列表', exact: true }).click();
+    await native.getByRole('button', { name: '取消', exact: true }).click();
+  });
+
   await test('new provider tabs preserve independent drafts and save the selected custom policy', async () => {
     await region().getByRole('button', { name: '添加模型提供商', exact: true }).click();
     await region().getByRole('combobox', { name: '提供商', exact: true }).selectOption('openai');
@@ -195,8 +226,7 @@ try {
     assert(overflow.scrollWidth <= overflow.clientWidth + 1, JSON.stringify(overflow));
     await page.screenshot({ path: path.join(artifacts, 'native-retry-settings-narrow.png'), fullPage: true });
     assert.deepEqual(pageErrors, []); assert.deepEqual(externalRequests, []);
-    const modelCalls = await page.evaluate(() => window.fixture.control.calls.filter(item => ['model_runtime_run', 'llm_proxy_request', 'llm_proxy_stream'].includes(item.command)));
-    assert.deepEqual(modelCalls, []);
+    assert.equal(await page.evaluate(() => window.fixture.control.calls.some(item => ['llm_proxy_request', 'llm_proxy_stream'].includes(item.command))), false);
   });
   await writeFile(path.join(artifacts, 'evidence.json'), JSON.stringify({ passed: evidence.length, browser: context.browser().version(), pageErrors, externalRequests, evidence }, null, 2));
   console.log('Model provider UI: ' + evidence.length + ' passed; evidence: ' + artifacts);
@@ -208,5 +238,5 @@ try {
   await context?.close();
   for (const [key, value] of Object.entries(environment)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   if (path.dirname(temp) !== path.resolve(projectTmp) || !path.basename(temp).startsWith('model-providers-ui-')) throw new Error('Unexpected browser fixture cleanup path');
-  await rm(temp, { recursive: true, force: true });
+  await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

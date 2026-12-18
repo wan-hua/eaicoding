@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
@@ -7,6 +7,8 @@ import { build } from 'esbuild';
 // Real Chromium + production AgentSettings. All native IPC and page requests stay in memory.
 // Run: node scripts/test-extensions-ui.mjs (no HTTP server, external service or model required).
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tauriConfig = JSON.parse(await readFile(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+const csp = Object.entries(tauriConfig.app.security.csp).map(([directive, value]) => `${directive} ${value}`).join('; ');
 const projectTmp = path.join(root, '.tmp');
 await mkdir(projectTmp, { recursive: true });
 const temp = await mkdtemp(path.join(projectTmp, 'extensions-ui-'));
@@ -19,7 +21,7 @@ const storageDirectory = 'C:/Users/fixture/AppData/Roaming/eaicoding/extensions'
 const workspaceName = 'workspace-architecture-review-with-a-very-long-skill-name';
 const source = (name, description) => ['---', 'name: ' + name, 'description: ' + description, '---', '# ' + name, 'Read the relevant project files before making changes.'].join('\n');
 const seed = {
-  config: { skillDirectories: [storageDirectory + '/skills'], disabledSkills: ['disabled-skill'], removedSkills: [], additionalRoots: [], commandsEnabled: false, allowedExecutables: ['git', 'node'], idleTimeoutSeconds: 600, mcpServers: [{ id: 'existing', name: '已有服务', enabled: true, transport: 'http', command: '', args: [], env: {}, url: 'https://offline.invalid/mcp', headers: {}, allowedTools: [], readOnlyTools: [] }] },
+  config: { skillDirectories: [storageDirectory + '/skills'], disabledSkills: ['disabled-skill'], removedSkills: [], additionalRoots: ['D:/legacy/read-root'], commandsEnabled: false, allowedExecutables: ['git', 'node'], idleTimeoutSeconds: 600, mcpServers: [{ id: 'existing', name: '已有服务', enabled: true, transport: 'http', command: '', args: [], env: {}, url: 'https://offline.invalid/mcp', headers: {}, allowedTools: [], readOnlyTools: [] }] },
   skills: [
     { name: 'code-review', description: '审阅代码变更并检查正确性、可维护性与测试覆盖。', path: storageDirectory + '/skills/code-review/SKILL.md', directory: storageDirectory + '/skills/code-review', enabled: true, managed: true },
     { name: 'disabled-skill', description: '保留在列表中的停用技能，可随时重新启用。', path: storageDirectory + '/skills/disabled-skill/SKILL.md', directory: storageDirectory + '/skills/disabled-skill', enabled: false, managed: true },
@@ -39,9 +41,9 @@ const entry = [
   'const storageDirectory = ' + JSON.stringify(storageDirectory) + ';',
   'const mcpJson = ' + JSON.stringify(mcpJson) + ';',
   "let data = JSON.parse(localStorage.getItem('extensions-ui-state') || 'null') || seed;",
-  'const control = { calls: [], dialogPaths: [], failAction: null, scanErrors: [], holdAction: null, release: null };',
+  'const control = { calls: [], dialogPaths: [], failAction: null, scanErrors: [], holdAction: null, release: null, nextWorkspaceSkills: null };',
   "const persist = () => localStorage.setItem('extensions-ui-state', JSON.stringify(data));",
-  'const inventory = () => ({ skills: data.skills, errors: control.scanErrors, storageDirectory });',
+  "const inventory = workspaceRoot => ({ skills: workspaceRoot === '/fixture/next-workspace' && control.nextWorkspaceSkills ? control.nextWorkspaceSkills : data.skills, errors: control.scanErrors, storageDirectory });",
   'const reply = result => structuredClone({ result, config: data.config });',
   'mockIPC(async (command, args) => {',
   '  control.calls.push({ command, args: structuredClone(args) });',
@@ -51,9 +53,9 @@ const entry = [
   "  if (command === 'agent_runtime_save_settings') { data.config = structuredClone(args.config); persist(); return structuredClone(data.config); }",
   "  if (command === 'agent_extensions_manage') {",
   '    const input = args.input;',
-  '    if (input.action === control.holdAction) { control.holdAction = null; await new Promise(resolve => { control.release = resolve; }); }',
   "    if (input.action === control.failAction) throw new Error('离线操作失败：' + input.action);",
-  "    if (input.action === 'skills.list') return reply(inventory());",
+  "    if (input.action === 'skills.list') { const result = reply(inventory(input.workspaceRoot)); if (input.action === control.holdAction) { control.holdAction = null; await new Promise(resolve => { control.release = resolve; }); } return result; }",
+  '    if (input.action === control.holdAction) { control.holdAction = null; await new Promise(resolve => { control.release = resolve; }); }',
   "    if (input.action === 'skills.toggle') { data.skills = data.skills.map(skill => skill.name === input.name ? { ...skill, enabled: input.enabled } : skill); data.config.disabledSkills = data.skills.filter(skill => !skill.enabled).map(skill => skill.name); }",
   "    else if (input.action === 'skills.read') return reply({ skill: data.skills.find(skill => skill.name === input.name), content: data.contents[input.name] });",
   "    else if (input.action === 'skills.save') { data.contents[input.name] = input.content; const description = input.content.match(/description: (.*)/)?.[1] || ''; data.skills = data.skills.map(skill => skill.name === input.name ? { ...skill, description, managed: true, directory: storageDirectory + '/skills/' + skill.name, path: storageDirectory + '/skills/' + skill.name + '/SKILL.md' } : skill); }",
@@ -69,10 +71,10 @@ const entry = [
   '}, { shouldMockEvents: true });',
   "const { useChatStore: chat } = await import('./src/stores/chat');",
   "const { default: AgentSettings } = await import('./src/components/agent-settings');",
-  "chat.setState({ sessions: [{ id: 'fixture-session', workspacePath: '/fixture/workspace', messages: [] }], activeSessionId: 'fixture-session' });",
+  "chat.setState({ sessions: [{ id: 'fixture-session', workspacePath: '/fixture/workspace', messages: [], createdAt: 1, updatedAt: 1 }], activeSessionId: 'fixture-session' });",
   "const app = createRoot(document.getElementById('root'));",
   "function Fixture() { const [section, setSection] = useState('extensions'); return <main className='fixture-shell'><nav className='fixture-nav' aria-label='测试设置导航'><button onClick={() => setSection('extensions')}>扩展页</button><button onClick={() => setSection('agent')}>Agent页</button></nav><div hidden={section !== 'extensions'}><AgentSettings section='extensions' /></div><div hidden={section !== 'agent'}><AgentSettings section='agent' /></div></main>; }",
-  'window.fixture = { control, snapshot: () => structuredClone(data), unmount: () => app.render(null), mount: () => app.render(<Fixture />) };',
+  "window.fixture = { control, snapshot: () => structuredClone(data), setWorkspace: path => chat.getState().setWorkspace('fixture-session', path), unmount: () => app.render(null), mount: () => app.render(<Fixture />) };",
   'window.fixture.mount();',
 ].join('\n');
 let context, page;
@@ -93,7 +95,13 @@ async function screenshot(name) { const file = path.join(artifacts, name + '.png
 
 try {
   const modulePath = process.env.EAICODING_PLAYWRIGHT_MODULE;
-  const { chromium } = modulePath ? await import(modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : await import('playwright').catch(() => import(pathToFileURL('D:/Programs/nodejs/node_cache/_npx/411d535eabdf86de/node_modules/playwright/index.mjs').href));
+  let playwright;
+  try {
+    playwright = await import(modulePath ? (modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : 'playwright');
+  } catch (cause) {
+    throw new Error('Playwright is required for this browser test. Install it in the project or set EAICODING_PLAYWRIGHT_MODULE to its absolute entry path.', { cause });
+  }
+  const { chromium } = playwright;
   const built = await build({ absWorkingDir: root, bundle: true, platform: 'browser', format: 'esm', target: 'es2022', write: false, logLevel: 'error', tsconfig: path.join(root, 'tsconfig.json'), outfile: path.join(temp, 'fixture.js'), stdin: { resolveDir: root, sourcefile: 'extensions-ui-fixture.tsx', loader: 'tsx', contents: entry } });
   const script = built.outputFiles.find(file => file.path.endsWith('.js')).text;
   const base = ':root{--background:#fff;--foreground:#24262a;--card:#fff;--secondary:#f5f6f8;--border:#e1e3e8;--muted-foreground:#656b76;--primary:#2468d7;--primary-foreground:#fff;--input:#d2d6de;--accent:#eff2f8;--destructive:#bc303a;--destructive-foreground:#fff;--font-sans:Arial,sans-serif;--dsw-alias-bg-mask-1:#0006;--dsw-alias-border-inverted:#e1e3e8;--harness-elevation-prominent:0 18px 70px #0003}*{box-sizing:border-box}body{margin:0;font:14px Arial,sans-serif;color:var(--foreground);background:var(--background)}button,input,select,textarea{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.5}button{border:1px solid var(--border);padding:6px 10px;border-radius:6px;background:var(--background);color:inherit}input,textarea{min-width:0;width:100%;padding:8px;border:1px solid var(--border);border-radius:6px;background:var(--background);color:inherit}h2,h3,h4,p{margin:0}.fixture-shell{max-width:850px;margin:0 auto;padding:24px}.fixture-nav{display:flex;gap:8px;margin-bottom:20px}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}[hidden]{display:none!important}@media(max-width:660px){.fixture-shell{padding:18px 16px}}';
@@ -101,7 +109,7 @@ try {
   const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script type="module" src="/fixture.js"></script></body></html>';
   context = await chromium.launchPersistentContext(path.join(temp, 'profile'), { headless: true, ...(process.env.EAICODING_BROWSER_CHANNEL ? { channel: process.env.EAICODING_BROWSER_CHANNEL } : {}), viewport: { width: 1000, height: 1100 }, serviceWorkers: 'block', env: { ...process.env }, args: ['--disable-background-networking', '--disable-component-update', '--no-first-run', '--no-default-browser-check', '--disk-cache-dir=' + path.join(temp, 'cache')] });
   context.setDefaultTimeout(10000);
-  await context.route('**/*', route => { const url = new URL(route.request().url()); if (url.origin !== origin) { externalRequests.push(url.href); return route.abort(); } return route.fulfill({ status: 200, contentType: url.pathname.endsWith('.js') ? 'text/javascript' : url.pathname.endsWith('.css') ? 'text/css' : 'text/html', body: url.pathname.endsWith('.js') ? script : url.pathname.endsWith('.css') ? style : html }); });
+  await context.route('**/*', route => { const url = new URL(route.request().url()); if (url.origin !== origin) { externalRequests.push(url.href); return route.abort(); } return route.fulfill({ status: 200, headers: url.pathname === '/' ? { 'content-security-policy': csp } : {}, contentType: url.pathname.endsWith('.js') ? 'text/javascript' : url.pathname.endsWith('.css') ? 'text/css' : 'text/html', body: url.pathname.endsWith('.js') ? script : url.pathname.endsWith('.css') ? style : html }); });
   page = await context.newPage(); page.on('pageerror', error => pageErrors.push(error.message)); await page.goto(origin);
 
   await test('自动读取、停用技能可见、来源与独立开关、Skills 无页底保存', async () => {
@@ -126,13 +134,32 @@ try {
     await page.evaluate(() => { window.fixture.control.holdAction = 'skills.list'; }); await region().getByRole('button', { name: '刷新技能', exact: true }).click(); await region().getByRole('status').filter({ hasText: '正在刷新技能…' }).waitFor(); assert.equal(await toggle('code-review').isDisabled(), true); assert.equal(await region().getByRole('button', { name: '导入技能', exact: true }).isDisabled(), true); await page.evaluate(() => { window.fixture.control.release(); window.fixture.control.release = null; }); await page.waitForFunction(() => !document.querySelector('.skills-toolbar button')?.disabled); await fail('skills.list'); await refresh(); await region().getByRole('alert').filter({ hasText: '离线操作失败：skills.list' }).waitFor(); assert.equal(await region().getByRole('article').count(), 4); await fail(null); await region().getByRole('button', { name: '重新读取', exact: true }).click(); await page.waitForFunction(() => !document.querySelector('.skills-toolbar button')?.disabled); await page.evaluate(() => { window.fixture.control.scanErrors = [{ path: 'D:/missing/skills', error: '目录暂时无法读取' }]; }); await refresh(); await region().getByRole('alert').filter({ hasText: '1 个目录读取失败' }).waitFor(); assert.equal(await region().getByRole('article').count(), 4); await page.evaluate(() => { window.fixture.control.scanErrors = []; }); await refresh(); assert.equal(await region().getByRole('alert').count(), 0);
   });
   await test('Skills 响应保留 MCP 草稿、Agent 保存保留最新技能与 MCP', async () => {
-    await page.getByRole('button', { name: 'Agent页', exact: true }).click(); const agent = page.getByRole('region', { name: 'Agent 设置', exact: true }); await agent.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).fill('900'); await page.getByRole('button', { name: '扩展页', exact: true }).click(); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); await region().getByRole('textbox', { name: 'MCP 服务器名称', exact: true }).fill('未保存 MCP 草稿'); await region().getByRole('tab', { name: 'Skills', exact: true }).click(); await page.waitForFunction(() => !document.querySelector('.skills-toolbar button')?.disabled); await toggle('code-review').click(); await saved(() => window.fixture.snapshot().config.disabledSkills.includes('code-review')); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); assert.equal(await region().getByRole('textbox', { name: 'MCP 服务器名称', exact: true }).inputValue(), '未保存 MCP 草稿'); await region().getByRole('button', { name: '保存设置', exact: true }).click(); await saved(() => window.fixture.snapshot().config.mcpServers[0].name === '未保存 MCP 草稿'); assert.ok(await page.evaluate(() => window.fixture.snapshot().config.disabledSkills.includes('code-review'))); await page.getByRole('button', { name: 'Agent页', exact: true }).click(); assert.equal(await agent.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).inputValue(), '900'); await agent.getByRole('button', { name: '保存设置', exact: true }).click(); await saved(() => window.fixture.snapshot().config.idleTimeoutSeconds === 900); assert.equal(await page.evaluate(() => window.fixture.snapshot().config.mcpServers[0].name), '未保存 MCP 草稿'); assert.ok(await page.evaluate(() => window.fixture.snapshot().config.disabledSkills.includes('code-review'))); await page.getByRole('button', { name: '扩展页', exact: true }).click();
+    await page.getByRole('button', { name: 'Agent页', exact: true }).click(); const agent = page.getByRole('region', { name: 'Agent 设置', exact: true }); assert.equal(await agent.getByRole('textbox', { name: '额外授权目录', exact: true }).count(), 0); await agent.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).fill('900'); await page.getByRole('button', { name: '扩展页', exact: true }).click(); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); await region().getByRole('textbox', { name: 'MCP 服务器名称', exact: true }).fill('未保存 MCP 草稿'); await region().getByRole('tab', { name: 'Skills', exact: true }).click(); await page.waitForFunction(() => !document.querySelector('.skills-toolbar button')?.disabled); await toggle('code-review').click(); await saved(() => window.fixture.snapshot().config.disabledSkills.includes('code-review')); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); assert.equal(await region().getByRole('textbox', { name: 'MCP 服务器名称', exact: true }).inputValue(), '未保存 MCP 草稿'); await region().getByRole('button', { name: '保存设置', exact: true }).click(); await saved(() => window.fixture.snapshot().config.mcpServers[0].name === '未保存 MCP 草稿'); assert.ok(await page.evaluate(() => window.fixture.snapshot().config.disabledSkills.includes('code-review'))); await page.getByRole('button', { name: 'Agent页', exact: true }).click(); assert.equal(await agent.getByRole('spinbutton', { name: '模型空闲超时', exact: true }).inputValue(), '900'); await agent.getByRole('button', { name: '保存设置', exact: true }).click(); await saved(() => window.fixture.snapshot().config.idleTimeoutSeconds === 900); assert.equal(await page.evaluate(() => window.fixture.snapshot().config.mcpServers[0].name), '未保存 MCP 草稿'); assert.ok(await page.evaluate(() => window.fixture.snapshot().config.disabledSkills.includes('code-review'))); assert.equal(await page.evaluate(() => 'additionalRoots' in window.fixture.snapshot().config), false); await page.getByRole('button', { name: '扩展页', exact: true }).click();
   });
   await test('MCP 选择 JSON、读取失败恢复、导入失败保留、成功立即持久化和警告', async () => {
     await region().getByRole('button', { name: '导入 MCP 配置', exact: true }).click(); const dialog = page.getByRole('dialog', { name: '导入 MCP 配置', exact: true }); await page.evaluate(() => window.fixture.control.dialogPaths.push('D:/source/mcp.json')); await fail('mcp.readSource'); await dialog.getByRole('button', { name: '选择 JSON 文件', exact: true }).click(); await dialog.getByRole('alert').filter({ hasText: '离线操作失败：mcp.readSource' }).waitFor(); await fail(null); await page.evaluate(() => window.fixture.control.dialogPaths.push('D:/source/mcp.json')); await dialog.getByRole('button', { name: '选择 JSON 文件', exact: true }).click(); await page.waitForFunction(() => document.querySelector('[aria-label="MCP 配置 JSON"]')?.value.includes('离线导入')); assert.equal(await dialog.getByRole('textbox', { name: 'MCP 配置 JSON' }).inputValue(), mcpJson); await fail('mcp.import'); await dialog.getByRole('button', { name: '导入并保存', exact: true }).click(); await dialog.getByRole('alert').filter({ hasText: '离线操作失败：mcp.import' }).waitFor(); assert.equal(await dialog.getByRole('textbox').inputValue(), mcpJson); assert.equal(await page.evaluate(() => window.fixture.snapshot().config.mcpServers.length), 1); await fail(null); await dialog.getByRole('button', { name: '导入并保存', exact: true }).click(); await dialog.waitFor({ state: 'hidden' }); await region().getByRole('status').filter({ hasText: '离线导入：请确认本机 node 运行环境可用。' }).waitFor(); assert.equal(await page.evaluate(() => window.fixture.snapshot().config.mcpServers.length), 2); assert.equal(await page.evaluate(() => window.fixture.control.calls.filter(item => item.command === 'agent_extensions_manage' && item.args.input.action === 'mcp.import').at(-1).args.input.sourcePath), 'D:/source/mcp.json'); await region().getByRole('tab', { name: 'Skills', exact: true }).click(); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); assert.equal(await region().getByRole('textbox', { name: 'MCP 服务器名称', exact: true }).nth(1).inputValue(), '离线导入'); await page.reload(); await skill('code-review').waitFor(); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); assert.equal(await region().getByRole('textbox', { name: 'MCP 服务器名称', exact: true }).count(), 2);
   });
   await test('390px 与 1000px 列表、长路径、编辑和 MCP 对话框无溢出', async () => {
     await region().getByRole('tab', { name: 'Skills', exact: true }).click(); await page.waitForFunction(() => !document.querySelector('.skills-toolbar button')?.disabled); await page.setViewportSize({ width: 390, height: 844 }); await skill(workspaceName).getByText('详情', { exact: true }).click(); await noOverflow('390px long path'); await screenshot('skills-390'); await skill('code-review').getByRole('button', { name: '编辑 code-review', exact: true }).click(); let dialog = page.getByRole('dialog', { name: '编辑 code-review', exact: true }); await dialog.waitFor(); await noOverflow('390px editor'); await screenshot('skill-editor-390'); await dialog.getByRole('button', { name: '取消', exact: true }).click(); await region().getByRole('tab', { name: 'MCP', exact: true }).click(); await region().getByRole('button', { name: '导入 MCP 配置', exact: true }).click(); dialog = page.getByRole('dialog', { name: '导入 MCP 配置', exact: true }); await dialog.waitFor(); await noOverflow('390px MCP dialog'); await screenshot('mcp-import-390'); await dialog.getByRole('button', { name: '取消', exact: true }).click(); await region().getByRole('tab', { name: 'Skills', exact: true }).click(); await page.setViewportSize({ width: 1000, height: 1100 }); await noOverflow('1000px final');
+  });
+  await test('切换工作区时丢弃旧技能响应并刷新新工作区', async () => {
+    await page.evaluate(() => { window.fixture.control.holdAction = 'skills.list'; });
+    await region().getByRole('button', { name: '刷新技能', exact: true }).click();
+    await region().getByRole('status').filter({ hasText: '正在刷新技能…' }).waitFor();
+    await page.evaluate(() => {
+      window.fixture.control.nextWorkspaceSkills = [{ name: 'next-workspace-only', description: '新工作区技能', path: 'D:/next/.agents/skills/next-workspace-only/SKILL.md', directory: 'D:/next/.agents/skills/next-workspace-only', enabled: true, managed: false }];
+      window.fixture.setWorkspace('/fixture/next-workspace');
+    });
+    await page.waitForFunction(() => document.querySelector('.skills-count')?.textContent === '正在读取…');
+    await page.evaluate(() => { window.fixture.control.release(); window.fixture.control.release = null; });
+    await skill('next-workspace-only').waitFor();
+    assert.equal(await skill('code-review').count(), 0);
+    const workspaceRoots = await page.evaluate(() => window.fixture.control.calls
+      .filter(item => item.command === 'agent_extensions_manage' && item.args.input.action === 'skills.list')
+      .map(item => item.args.input.workspaceRoot));
+    assert.equal(workspaceRoots.at(-1), '/fixture/next-workspace');
+    await page.evaluate(() => { window.fixture.control.nextWorkspaceSkills = null; window.fixture.setWorkspace('/fixture/workspace'); });
+    await skill('code-review').waitFor();
   });
   await test('卸载后忽略未完成响应，重新进入可恢复', async () => {
     await page.evaluate(() => { window.fixture.control.holdAction = 'skills.list'; }); await region().getByRole('button', { name: '刷新技能', exact: true }).click(); await region().getByRole('status').filter({ hasText: '正在刷新技能…' }).waitFor(); await page.evaluate(() => window.fixture.unmount()); await region().waitFor({ state: 'hidden' }); await page.evaluate(() => { window.fixture.control.release(); window.fixture.control.release = null; }); await page.evaluate(() => window.fixture.mount()); await skill('code-review').waitFor(); assert.equal(await skill('imported-directory').count(), 0);

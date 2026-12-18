@@ -131,7 +131,13 @@ function assertReference(ref) { assert.deepEqual(Object.keys(ref).sort(), ['id',
 
 try {
   const modulePath = process.env.EAICODING_PLAYWRIGHT_MODULE;
-  const { chromium } = modulePath ? await import(modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : await import('playwright').catch(() => import(pathToFileURL('D:/Programs/nodejs/node_cache/_npx/411d535eabdf86de/node_modules/playwright/index.mjs').href));
+  let playwright;
+  try {
+    playwright = await import(modulePath ? (modulePath.startsWith('file:') ? modulePath : pathToFileURL(path.resolve(modulePath)).href) : 'playwright');
+  } catch (cause) {
+    throw new Error('Playwright is required for this browser test. Install it in the project or set EAICODING_PLAYWRIGHT_MODULE to its absolute entry path.', { cause });
+  }
+  const { chromium } = playwright;
   const built = await build({ absWorkingDir: root, bundle: true, platform: 'browser', format: 'esm', target: 'es2022', write: false, logLevel: 'error', tsconfig: path.join(root, 'tsconfig.json'), external: ['@huggingface/transformers'], loader: { '.css': 'empty' }, stdin: { resolveDir: root, sourcefile: 'image-input-ui-fixture.tsx', loader: 'tsx', contents: entry } });
   const script = built.outputFiles[0].contents;
   let style = ':root{--background:#fff;--foreground:#222;--card:#fff;--secondary:#eee;--border:#ddd;--muted-foreground:#777;--primary:#176cbd;--accent:#f3f3f3;--font-sans:Arial,sans-serif;--dsw-alias-button-info-fill:#176cbd}*{box-sizing:border-box}html,body,#root{height:100%;margin:0}button{font:inherit}button:disabled{cursor:default}[hidden]{display:none!important}.harness-chat-column{display:flex;flex-direction:column;height:100vh}.chat-message-scroll{flex:1;min-height:0}.flex{display:flex}.flex-col{flex-direction:column}.h-full{height:100%}.min-w-0{min-width:0}.relative{position:relative}.overflow-hidden{overflow:hidden}.shrink-0{flex-shrink:0}.justify-end{justify-content:flex-end}.items-end{align-items:flex-end}.gap-2{gap:8px}.gap-3{gap:12px}.text-sm{font-size:14px}.chat-message-content{padding:24px;margin:auto}.chat-message-content>div{margin-bottom:16px}';

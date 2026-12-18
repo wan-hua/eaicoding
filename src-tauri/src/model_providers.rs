@@ -6,7 +6,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 static WRITE: Mutex<()> = Mutex::const_new(());
@@ -60,7 +60,31 @@ fn valid_base(base: &str) -> Result<Url, String> {
     {
         return Err("请输入不带账号、查询参数或片段的 HTTP/HTTPS 接口地址".into());
     }
+    if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
+        return Err("远端接口必须使用 HTTPS，HTTP 仅允许回环地址".into());
+    }
     Ok(url)
+}
+fn validate_model_endpoints(models: &[Value], routes: &[Endpoint]) -> Result<(), String> {
+    for model in models {
+        if let Some(value) = model.get("baseUrl").filter(|value| !value.is_null()) {
+            let base = value.as_str().ok_or("模型接口地址无效")?;
+            if !base.is_empty() {
+                valid_base(base)?;
+            }
+        }
+    }
+    for endpoint in routes {
+        valid_base(&endpoint.base_url)?;
+    }
+    Ok(())
+}
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_start_matches('[').trim_end_matches(']');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 fn path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app
@@ -200,12 +224,22 @@ fn discovered_model_limits(row: &Value) -> Value {
 }
 
 fn discovered_input_modalities(row: &Value) -> Option<Value> {
-    let values = [&row["inputModalities"], &row["input"], &row["input_modalities"], &row["architecture"]["input_modalities"]];
+    let values = [
+        &row["inputModalities"],
+        &row["input"],
+        &row["input_modalities"],
+        &row["architecture"]["input_modalities"],
+    ];
     for value in values {
         if let Some(modalities) = value.as_array() {
-            let input: Vec<&str> = modalities.iter().filter_map(Value::as_str)
-                .filter(|value| matches!(*value, "text" | "image")).collect();
-            if !input.is_empty() { return Some(json!(input)); }
+            let input: Vec<&str> = modalities
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|value| matches!(*value, "text" | "image"))
+                .collect();
+            if !input.is_empty() {
+                return Some(json!(input));
+            }
         }
     }
     None
@@ -232,17 +266,17 @@ pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Re
     if input.models.len() > 10000 {
         return Err("模型数量过多".into());
     }
+    if input.routes.len() > 10000 {
+        return Err("模型端点过多".into());
+    }
+    validate_model_endpoints(&input.models, &input.routes)?;
     for model in &mut input.models {
         protect_model_headers(model)?;
     }
     if !protocol_valid(&input.protocol) {
         return Err("不支持的模型协议".into());
     }
-    if input.routes.len() > 10000 {
-        return Err("模型端点过多".into());
-    }
     for endpoint in &input.routes {
-        valid_base(&endpoint.base_url)?;
         if !protocol_valid(&endpoint.protocol) {
             return Err("不支持的模型协议".into());
         }
@@ -251,6 +285,9 @@ pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Re
     let _profile_lock = profile_lock.lock().await;
     let _lock = WRITE.lock().await;
     let mut routes = read(&app).await?;
+    let previous_routes = routes.clone();
+    let id = input.id.clone();
+    let provider = input.provider.clone();
     let old = routes.get(&input.id);
     if old.is_some_and(|r| !r.provider.is_empty() && r.provider != input.provider) {
         return Err("不能修改已保存的提供商标识".into());
@@ -262,7 +299,10 @@ pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Re
             return Err("API 密钥包含无效字符或过长".into())
         }
         Some(key) if !key.is_empty() => crypto::encrypt_secret(key)?,
-        _ => old.map(|r| r.encrypted_key.clone()).unwrap_or_default(),
+        _ => old
+            .map(|route| crypto::migrate_secret(route.encrypted_key.clone()))
+            .transpose()?
+            .unwrap_or_default(),
     };
     let env_key = input.env_key.unwrap_or_default();
     if !env_key
@@ -270,10 +310,6 @@ pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Re
         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
     {
         return Err("环境变量名称无效".into());
-    }
-    if replacing_key {
-        crate::model_runtime::store_credential(&app, &input.id, &input.provider, Value::Null)
-            .await?;
     }
     routes.insert(
         input.id,
@@ -288,7 +324,23 @@ pub async fn model_provider_save(app: AppHandle, mut input: ProviderInput) -> Re
             routes: input.routes,
         },
     );
-    write(&app, &routes).await
+    // Commit the route file first. If it fails, the runtime grant remains
+    // available and the caller can retry without losing credentials.
+    write(&app, &routes).await?;
+    if replacing_key {
+        if let Err(error) =
+            crate::model_runtime::store_credential(&app, &id, &provider, Value::Null).await
+        {
+            // Do not leave a newly saved route paired with an old runtime grant
+            // when cleanup itself fails. Restore the previous route snapshot.
+            let rollback = write(&app, &previous_routes).await;
+            return match rollback {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(format!("{error}；恢复模型配置失败：{rollback_error}")),
+            };
+        }
+    }
+    Ok(())
 }
 #[tauri::command]
 pub async fn model_provider_remove(app: AppHandle, id: String) -> Result<(), String> {
@@ -296,9 +348,17 @@ pub async fn model_provider_remove(app: AppHandle, id: String) -> Result<(), Str
     let _profile_lock = profile_lock.lock().await;
     let _lock = WRITE.lock().await;
     let mut routes = read(&app).await?;
-    crate::model_runtime::store_credential(&app, &id, "", Value::Null).await?;
+    let previous_routes = routes.clone();
     routes.remove(&id);
-    write(&app, &routes).await
+    write(&app, &routes).await?;
+    if let Err(error) = crate::model_runtime::store_credential(&app, &id, "", Value::Null).await {
+        let rollback = write(&app, &previous_routes).await;
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!("{error}；恢复模型配置失败：{rollback_error}")),
+        };
+    }
+    Ok(())
 }
 #[tauri::command]
 pub async fn model_provider_status(app: AppHandle) -> Result<BTreeMap<String, bool>, String> {
@@ -347,16 +407,34 @@ pub async fn model_provider_logout(app: AppHandle, id: String) -> Result<(), Str
     let _profile_lock = profile_lock.lock().await;
     let _lock = WRITE.lock().await;
     let mut routes = read(&app).await?;
-    let route = routes.get_mut(&id).ok_or("提供商已删除")?;
-    crate::model_runtime::store_credential(&app, &id, &route.provider, Value::Null).await?;
-    route.encrypted_key.clear();
-    write(&app, &routes).await
+    let previous_routes = routes.clone();
+    let provider = routes.get(&id).ok_or("提供商已删除")?.provider.clone();
+    routes
+        .get_mut(&id)
+        .ok_or("提供商已删除")?
+        .encrypted_key
+        .clear();
+    write(&app, &routes).await?;
+    if let Err(error) =
+        crate::model_runtime::store_credential(&app, &id, &provider, Value::Null).await
+    {
+        let rollback = write(&app, &previous_routes).await;
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!("{error}；恢复模型配置失败：{rollback_error}")),
+        };
+    }
+    Ok(())
 }
 pub async fn runtime_registration(app: &AppHandle, id: &str) -> Result<Value, String> {
     let route = read(app).await?.remove(id).ok_or("提供商已删除")?;
     if !route.runtime {
         return Err("提供商未启用本地认证运行时，请重新保存模型设置".into());
     }
+    if !route.base_url.is_empty() {
+        valid_base(&route.base_url)?;
+    }
+    validate_model_endpoints(&route.models, &route.routes)?;
     let key = if !route.encrypted_key.is_empty() {
         crypto::decrypt_secret(route.encrypted_key)?
     } else {
@@ -585,7 +663,9 @@ pub async fn model_provider_discover(
                 .or_else(|| row["name"].as_str())
                 .unwrap_or(&id);
             let mut model = json!({"id":id,"name":name,"ownedBy":null});
-            if let Some(input) = discovered_input_modalities(&row) { model["inputModalities"] = input; }
+            if let Some(input) = discovered_input_modalities(&row) {
+                model["inputModalities"] = input;
+            }
             model
                 .as_object_mut()?
                 .extend(discovered_model_limits(&row).as_object()?.clone());
@@ -600,11 +680,24 @@ mod tests {
     use super::*;
     #[test]
     fn image_input_capabilities_preserve_only_declared_modalities() {
-        for row in [json!({"inputModalities":["text","image"]}), json!({"input":["text","image"]}), json!({"architecture":{"input_modalities":["text","image"]}})] {
-            assert_eq!(discovered_input_modalities(&row), Some(json!(["text","image"])));
+        for row in [
+            json!({"inputModalities":["text","image"]}),
+            json!({"input":["text","image"]}),
+            json!({"architecture":{"input_modalities":["text","image"]}}),
+        ] {
+            assert_eq!(
+                discovered_input_modalities(&row),
+                Some(json!(["text", "image"]))
+            );
         }
-        assert_eq!(discovered_input_modalities(&json!({"input":["text"]})), Some(json!(["text"])));
-        assert_eq!(discovered_input_modalities(&json!({"id":"vision-sounding-model"})), None);
+        assert_eq!(
+            discovered_input_modalities(&json!({"input":["text"]})),
+            Some(json!(["text"]))
+        );
+        assert_eq!(
+            discovered_input_modalities(&json!({"id":"vision-sounding-model"})),
+            None
+        );
     }
     #[test]
     fn discovered_model_limits_preserve_declared_capabilities() {
@@ -627,6 +720,40 @@ mod tests {
             json!({})
         );
     }
+    #[test]
+    fn remote_http_is_rejected_but_loopback_http_is_allowed() {
+        assert!(valid_base("http://gateway.example/v1").is_err());
+        assert!(valid_base("http://127.0.0.1:8080/v1").is_ok());
+        assert!(valid_base("http://[::1]:8080/v1").is_ok());
+        assert!(valid_base("http://localhost:8080/v1").is_ok());
+        assert!(valid_base("https://gateway.example/v1").is_ok());
+    }
+
+    #[test]
+    fn saved_model_endpoints_reject_remote_http_and_allow_loopback() {
+        assert!(
+            validate_model_endpoints(&[json!({"baseUrl":"http://gateway.example/v1"})], &[])
+                .is_err()
+        );
+        assert!(validate_model_endpoints(
+            &[],
+            &[Endpoint {
+                base_url: "http://gateway.example/v1".into(),
+                protocol: "pi-ai".into(),
+            }]
+        )
+        .is_err());
+        assert!(validate_model_endpoints(
+            &[json!({"baseUrl":"http://127.0.0.1:8080/v1"})],
+            &[Endpoint {
+                base_url: "https://gateway.example/v1".into(),
+                protocol: "pi-ai".into(),
+            }]
+        )
+        .is_ok());
+        assert!(validate_model_endpoints(&[json!({"baseUrl":""})], &[]).is_ok());
+    }
+
     #[test]
     fn model_headers_are_encrypted_and_isolated_by_model_and_endpoint() {
         let mut model = json!({"id":"coder","headers":{"X-Fixture-Route":"fixture-header-secret","Authorization":"Bearer fixture-model-key"}});
